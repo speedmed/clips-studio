@@ -46,10 +46,24 @@ CREATE TABLE IF NOT EXISTS videos (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS video_ranges (
+    range_key  TEXT PRIMARY KEY,
+    video_id   TEXT NOT NULL REFERENCES videos(video_id),
+    start_s    REAL NOT NULL CHECK (start_s >= 0),
+    end_s      REAL NOT NULL CHECK (end_s > start_s),
+    path       TEXT NOT NULL DEFAULT '',
+    duration   REAL NOT NULL DEFAULT 0 CHECK (duration >= 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (video_id, start_s, end_s)
+);
 
+CREATE INDEX IF NOT EXISTS idx_video_ranges_video_id
+ON video_ranges(video_id, start_s, end_s);
 CREATE TABLE IF NOT EXISTS clips (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     video_id      TEXT NOT NULL REFERENCES videos(video_id),
+    range_key TEXT REFERENCES video_ranges(range_key),
     start_s       REAL NOT NULL,
     end_s         REAL NOT NULL,
     score         INTEGER NOT NULL,
@@ -559,6 +573,16 @@ class StateDB:
                        "exported_at"):
             if column not in existing:
                 self.conn.execute(f"ALTER TABLE clips ADD COLUMN {column} TEXT DEFAULT ''")
+        if "range_key" not in existing:
+            self.conn.execute(
+                "ALTER TABLE clips ADD COLUMN "
+                "range_key TEXT REFERENCES video_ranges(range_key)"
+            )
+
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clips_range_key "
+            "ON clips(range_key)"
+        )
         if "exported_at" not in existing:
             # Exports were only logged as a learning signal before the mark
             # existed. Carry that history over once, so a clip exported last
@@ -1173,6 +1197,73 @@ class StateDB:
                               (platform, video_id))
         self.conn.commit()
 
+    def upsert_video_range(
+        self,
+        range_key: str,
+        video_id: str,
+        start_s: float,
+        end_s: float,
+        path: str = "",
+        duration: float = 0.0,
+    ) -> None:
+        """Register a downloaded interval belonging to an original VOD."""
+        import math
+
+        from core.video_range import make_range_key, normalize_video_range
+
+        selected = normalize_video_range(start_s, end_s)
+        if selected is None:
+            raise ValueError("A video range is required")
+
+        expected_key = make_range_key(video_id, selected)
+        if range_key != expected_key:
+            raise ValueError("range_key does not match the video and interval")
+
+        if not math.isfinite(duration) or duration < 0:
+            raise ValueError("duration must be a finite, non-negative number")
+
+        now = _now()
+
+        self.conn.execute(
+            """
+            INSERT INTO video_ranges
+                (range_key, video_id, start_s, end_s, path, duration,
+                 created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(range_key) DO UPDATE SET
+                path = CASE WHEN excluded.path != ''
+                            THEN excluded.path ELSE video_ranges.path END,
+                duration = CASE WHEN excluded.duration > 0
+                                THEN excluded.duration ELSE video_ranges.duration END,
+                updated_at = excluded.updated_at
+            """,
+            (
+                range_key,
+                video_id,
+                selected.start_seconds,
+                selected.end_seconds,
+                path,
+                duration,
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+
+    def get_video_range(self, range_key: str) -> sqlite3.Row | None:
+        """Retrieve a downloaded interval by its stable identity."""
+        return self.conn.execute(
+            "SELECT * FROM video_ranges WHERE range_key = ?",
+            (range_key,),
+        ).fetchone()
+
+    def video_ranges_for_video(self, video_id: str) -> list[sqlite3.Row]:
+        """List registered intervals for an original VOD."""
+        return self.conn.execute(
+            "SELECT * FROM video_ranges WHERE video_id = ? ORDER BY start_s, end_s",
+            (video_id,),
+        ).fetchall()
+
     def set_video_status(self, video_id: str, status: str) -> None:
         self.conn.execute(
             "UPDATE videos SET status = ?, updated_at = ? WHERE video_id = ?",
@@ -1206,15 +1297,22 @@ class StateDB:
         hashtags: str = "",
         scores: str = "",
         render_opts: str = "",
+        range_key: str | None = None,
     ) -> int | None:
         """Insert a clip; returns its id, or None if this exact clip already
         exists (the UNIQUE constraint is the last line of duplicate defense)."""
+        if range_key is not None:
+            source_range = self.get_video_range(range_key)
+            if source_range is None:
+                raise ValueError(f"Unknown video range: {range_key}")
+            if source_range["video_id"] != video_id:
+                raise ValueError("Clip video_id does not match its source range")
         try:
             cur = self.conn.execute(
-                """INSERT INTO clips (video_id, start_s, end_s, score, hook, path, status,
+                """INSERT INTO clips (video_id, range_key, start_s, end_s, score, hook, path, status,
                                       title, description, hashtags, scores, render_opts, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (video_id, round(start, 2), round(end, 2), score, hook, path, status,
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (video_id, range_key, round(start, 2), round(end, 2), score, hook, path, status,
                  title, description, hashtags, scores, render_opts, _now()),
             )
             self.conn.commit()
@@ -1651,6 +1749,20 @@ class StateDB:
             "ORDER BY position, id LIMIT 1",
             (video_id, *statuses),
         ).fetchone()
+
+    def jobs_for_video(
+        self, video_id: str, statuses: tuple[str, ...]
+    ) -> list[sqlite3.Row]:
+        """All jobs for this video in the requested statuses."""
+        if not video_id or not statuses:
+            return []
+
+        marks = ",".join("?" * len(statuses))
+        return self.conn.execute(
+            f"SELECT * FROM jobs WHERE video_id = ? AND status IN ({marks}) "
+            "ORDER BY position, id",
+            (video_id, *statuses),
+        ).fetchall()
 
     def set_job(self, job_id: int, **fields) -> None:
         cols = ", ".join(f"{k} = ?" for k in fields)

@@ -297,7 +297,7 @@ class Worker(threading.Thread):
 
                         process_longform(payload["url"], cfg, db, payload["longform"])
                     else:
-                        process_video(payload["url"], cfg, db, force=payload.get("force", False))
+                        process_video(payload["url"], cfg, db, force=payload.get("force", False), start_seconds=payload.get("start_seconds"), end_seconds=payload.get("end_seconds"))
                 elif job["type"] == "render":
                     self._rerender_clip(db, payload)
                 elif job["type"] == "translate":
@@ -515,7 +515,7 @@ class Worker(threading.Thread):
             )
             clip_path = Path(clip["path"]) if clip["path"] else None
             stem = _safe_name(clip["title"] or clip["hook"] or "", f"clip_{clip_id}")
-            src_lang = self._source_language(clip["video_id"], data_dir)
+            src_lang = self._source_language(clip, data_dir)
             post = {
                 "title": clip["title"] or "",
                 "description": clip["description"] or "",
@@ -574,11 +574,15 @@ class Worker(threading.Thread):
         if stage != "translate":
             print(f"      Multilingual publish complete: {len(written)} file(s) in {folder}")
 
-    def _source_language(self, video_id: str, data_dir: Path) -> str:
+    def _source_language(self, clip, data_dir: Path) -> str:
         try:
             from transcription.transcriber import detected_language
 
-            return detected_language(video_id, data_dir / "transcripts")
+            return detected_language(
+                clip["video_id"],
+                data_dir / "transcripts",
+                cache_id=clip["range_key"] or clip["video_id"],
+            )
         except Exception:
             return "en"
 
@@ -591,7 +595,16 @@ class Worker(threading.Thread):
             from core.models import ClipCandidate, Segment
             from video.captions import DEFAULT_STYLE, build_caption_lines
 
-            tpath = data_dir / "transcripts" / f"{clip['video_id']}.json"
+            range_key = clip["range_key"]
+            source_range = db.get_video_range(range_key) if range_key else None
+
+            if range_key and source_range is None:
+                return []
+
+            cache_id = range_key or clip["video_id"]
+            offset = float(source_range["start_s"]) if source_range else 0.0
+
+            tpath = data_dir / "transcripts" / f"{cache_id}.json"
             if not tpath.exists():
                 return []
             data = _json.loads(tpath.read_text(encoding="utf-8"))
@@ -599,7 +612,7 @@ class Worker(threading.Thread):
             opts = _json.loads(clip["render_opts"]) if clip["render_opts"] else {}
             wpc = {**DEFAULT_STYLE, **(opts.get("caption_style") or {})}["words_per_caption"]
             cand = ClipCandidate(
-                start=clip["start_s"], end=clip["end_s"], score=clip["score"] or 0
+                start=float(clip["start_s"]) - offset, end=float(clip["end_s"]) - offset, score=clip["score"] or 0,
             )
             return build_caption_lines(segments, cand, wpc)
         except Exception as e:
@@ -724,8 +737,12 @@ class Worker(threading.Thread):
             made = vid and not payload.get("force") and db.shorts_made(vid)
             if not longform.get("shorts") or made:
                 return
-        if (vid and not payload.get("longform") and not payload.get("force")
-                and db.shorts_made(vid)):
+        if (vid
+            and not payload.get("longform")
+            and not payload.get("force")
+            and payload.get("start_seconds") is None
+            and db.shorts_made(vid)
+        ):
             # Its Shorts were made before and nobody asked for them again:
             # process_video stops before the AI is needed, and the job ends
             # as done with no model at all, as it always did.
@@ -775,7 +792,7 @@ class Worker(threading.Thread):
         self._progress_span(job_id, 0.0, 0.5)
         shorts_failed: RendersFailedError | None = None
         try:
-            process_video(payload["url"], copy.deepcopy(cfg), db, force=payload.get("force", False))
+            process_video(payload["url"], copy.deepcopy(cfg), db, force=payload.get("force", False), start_seconds=payload.get("start_seconds"), end_seconds=payload.get("end_seconds"))
         except RendersFailedError as e:
             shorts_failed = e
         self._progress_span(job_id, 0.5, 1.0)

@@ -54,6 +54,12 @@ _RETENTION_IGNORE_START_RATIO = 0.05
 _RETENTION_CLIP_RADIUS_SECONDS = 12
 _RETENTION_EDGE_WEIGHT = 0.925
 
+from chat_downloader import ChatDownloader
+from sources import ytdlp_common
+
+downloader = ChatDownloader(
+    cookies=ytdlp_common.chat_downloader_cookie_file()
+)
 
 def audience_curve(url: str, video_id: str, duration: float) -> np.ndarray | None:
     """Per-second 0..1 hype curve for this video, or None when the platform
@@ -61,23 +67,47 @@ def audience_curve(url: str, video_id: str, duration: float) -> np.ndarray | Non
     return audience_signals(url, video_id, duration)[0]
 
 
-def audience_signals(url: str, video_id: str, duration: float) -> tuple[np.ndarray | None, list]:
-    """(the hype curve, the chat messages it came from). The messages are
-    [(offset seconds, author, text)] when the curve came from chat replay, for
-    the gaming profile's reading of what chat said (analysis/chat_moments.py);
-    empty for the other sources. Never raises."""
+def audience_signals(
+    url: str,
+    video_id: str,
+    duration: float,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+) -> tuple[np.ndarray | None, list]:
+    """(hype curve, chat messages).
+
+    Full-video jobs retain their existing audience-signal sources.
+    Range jobs fetch only the selected YouTube chat replay interval and
+    convert message times to offsets relative to the downloaded segment.
+    Never raises.
+    """
     try:
         if video_id.startswith("tw_clip_"):
             return None, []
+
         if video_id.startswith("tw_"):
             messages = _twitch_chat(video_id[3:], duration)
             return _chatters_to_curve(messages, duration), messages
-        if video_id.startswith("kick_"):
-            return None, []  # Kick retains no chat after the stream ends
 
-        # YouTube: private organic retention is the best signal when the user
-        # has already authorized it. No token / wrong channel / no data is a
-        # normal condition, so each case falls through to the public sources.
+        if video_id.startswith("kick_"):
+            return None, []
+
+        # Range jobs must not use full-VOD retention or heatmap curves:
+        # their timestamps would not align with the downloaded segment.
+        if start_seconds is not None or end_seconds is not None:
+            if start_seconds is None or end_seconds is None:
+                raise ValueError(
+                    "Both start_seconds and end_seconds are required for range chat."
+                )
+
+            messages = _youtube_range_chat(
+                url,
+                float(start_seconds),
+                float(end_seconds),
+            )
+            return _chatters_to_curve(messages, duration), messages
+
+        # Existing full-video YouTube behavior.
         organic = _youtube_organic_retention(video_id, duration)
         if organic is not None:
             return organic, []
@@ -88,6 +118,7 @@ def audience_signals(url: str, video_id: str, duration: float) -> tuple[np.ndarr
 
         messages = _youtube_live_chat(url, video_id, duration)
         return _chatters_to_curve(messages, duration), messages
+
     except Exception as e:
         print(f"      (audience signal unavailable: {e})")
         return None, []
@@ -440,6 +471,81 @@ def _youtube_live_chat(url: str, video_id: str, duration: float) -> list[tuple[f
                     continue
         return out
 
+def _youtube_range_chat(
+    url: str,
+    start_seconds: float,
+    end_seconds: float,
+) -> list[tuple[float, str, str]]:
+    """Retrieve only the selected YouTube VOD chat interval.
+
+    Returned timestamps are relative to the beginning of the selected
+    interval, matching the downloaded segment and its Whisper transcript.
+    """
+    messages: list[tuple[float, str, str]] = []
+    downloader = None
+
+    try:
+        from chat_downloader import ChatDownloader
+        from sources.ytdlp_common import chat_downloader_cookie_file
+
+        downloader = ChatDownloader(
+            cookies=chat_downloader_cookie_file()
+        )
+
+        chat = downloader.get_chat(
+            url=url,
+            start_time=start_seconds,
+            end_time=end_seconds,
+            message_groups=["all"],
+            max_attempts=5,
+            timeout=55,
+        )
+
+        for item in chat:
+            try:
+                absolute_time = float(item["time_in_seconds"])
+
+                # Use a half-open interval: [start, end).
+                if not start_seconds <= absolute_time < end_seconds:
+                    continue
+
+                author = item.get("author") or {}
+                if not isinstance(author, dict):
+                    continue
+
+                author_id = author.get("id") or author.get("name")
+                message_text = str(item.get("message") or "").strip()
+
+                if not author_id or not message_text:
+                    continue
+
+                relative_time = absolute_time - start_seconds
+
+                messages.append((
+                    relative_time,
+                    str(author_id),
+                    message_text,
+                ))
+
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        print(
+            f"      YouTube range chat retrieved: {len(messages)} messages "
+            f"({start_seconds:.0f}s–{end_seconds:.0f}s)"
+        )
+
+    except Exception as e:
+        print(f"      (YouTube range chat unavailable: {e})")
+
+    finally:
+        if downloader is not None:
+            try:
+                downloader.close()
+            except Exception:
+                pass
+
+    return messages
 
 def _yt_text(renderer: dict) -> str:
     """A YouTube chat message as text: its text runs, and emoji as the emoji

@@ -147,5 +147,7 @@ feedback:
   # feedback-relay/README.md to deploy). Empty = reports save to a file.
   relay_url: "https://clips-studio-feedback.clipsstudio.workers.dev"
 
+youtube_cookies: file
+
 paths:
   data_dir: data

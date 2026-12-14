@@ -141,31 +141,47 @@ def metadata(url: str) -> tuple[str, str]:
     )
 
 
-def download(url: str, output_dir: Path, vertical: bool = False) -> DownloadedVideo:
-    """`vertical`: the vertical version only, for Vertical Live. Files are
-    imported as they are, so it makes no difference to them."""
+def download(url: str, output_dir: Path, vertical: bool = False, start_seconds: float | None = None, end_seconds: float | None = None,) -> DownloadedVideo:
+    """Download a source video, optionally selecting a YouTube VOD range."""
     source, video_id = identify(url)
+
+    selected_range = None
+    if start_seconds is not None or end_seconds is not None:
+        from core.video_range import normalize_video_range
+
+        selected_range = normalize_video_range(start_seconds, end_seconds)
+
+        if source != "youtube":
+            raise ValueError("Time-range downloading is supported for YouTube VODs only.")
+
+        if vertical:
+            raise ValueError("Time-range downloading cannot be combined with Vertical Live.")
+
     if source == "local":
-        # Only reachable if the imported copy in downloads/ was deleted.
         raise ValueError(
             "The uploaded video's imported copy is gone — upload the file again."
         )
+
     _clear_stale_partials(output_dir, video_id)
+
     try:
+        if selected_range is not None:
+            return youtube.download_range(
+                url,
+                output_dir,
+                selected_range.start_seconds,
+                selected_range.end_seconds,
+            )
+
         if source == "twitch":
             return twitch.download(url, output_dir, vertical=vertical)
+
         if source == "kick":
             return kick.download(url, output_dir, vertical=vertical)
+
         return youtube.download(url, output_dir, vertical=vertical)
+
     except Exception as e:
-        # Every platform's download passes through here, so the yt-dlp version
-        # travels with the failure from one place rather than three.
-        # `ytdlp_common.failure_note` decides when it belongs (it is left off
-        # cancellations and off the failures the sources already explain).
-        #
-        # The exception is re-raised, not replaced: only its message grows, so
-        # callers catching DownloadError, ValueError or Exception still do, and
-        # the traceback still points at the platform that failed.
         note = ytdlp_common.failure_note(e)
         if note:
             e.args = (f"{e}\n\n{note}",)

@@ -15,11 +15,11 @@
 
 # Extractors break whenever a site changes, so this is the one dependency
 # you always want newest. No ceiling.
-yt-dlp>=2026.8.19
+yt-dlp==2026.12.06
 # YouTube's player JavaScript solver scripts for the YouTube cookies fallback
 # (run by the bundled QuickJS, scripts/fetch_quickjs.py). Bump with yt-dlp: it
 # expects the version in yt_dlp/extractor/youtube/jsc/_builtin/vendor/_info.py.
-yt-dlp-ejs==0.8.0
+yt-dlp-ejs==0.9.0
 
 # ---- transcription and vision --------------------------------------------
 # MFCC features for the active-speaker model. Tiny and pure Python; the
@@ -85,3 +85,5 @@ nvidia-ml-py>=12.575.51,<14
 # Voices are NOT bundled: ~60 MB each across 15 languages, downloaded on
 # demand into data/voices/ the first time a language is dubbed.
 piper-tts>=1.5.0,<2
+
+chat-downloader @ git+https://github.com/Indigo128/chat-downloader.git@master

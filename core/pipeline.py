@@ -262,7 +262,31 @@ def _check_length(db: StateDB, final_path: Path, made: float) -> None:
     raise RuntimeError(f"the clip came out {actual:.1f}s long instead of {made:.0f}s")
 
 
-def process_video(url: str, config: dict, db: StateDB, force: bool = False) -> list[RenderedClip]:
+def process_video(url: str, config: dict, db: StateDB, force: bool = False, start_seconds: float | None = None, end_seconds: float | None = None) -> list[RenderedClip]:
+    from core.video_range import normalize_video_range
+
+    try:
+        selected_range = normalize_video_range(start_seconds, end_seconds)
+    except ValueError as e:
+        raise ValueError(f"Invalid video range: {e}") from e
+
+    vertical_requested = _vertical_live_requested(config)
+
+    if selected_range is not None:
+        from sources import dispatch
+
+        source, _ = dispatch.identify(url)
+
+        if source != "youtube":
+            raise ValueError(
+                "Time-range processing is supported for YouTube VODs only."
+            )
+
+        if vertical_requested:
+            raise ValueError(
+                "Time-range processing cannot be combined with Vertical Live."
+            )
+
     import time
 
     data_dir = Path(config["paths"]["data_dir"])
@@ -276,7 +300,18 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False) -> l
 
     print(f"[1/4] Downloading: {url}")
     progress.emit(stage="download", message=url)
-    video = _cached_or_download(url, data_dir, db, vertical=_vertical_live_requested(config))
+    video = _cached_or_download(
+        url,
+        data_dir,
+        db,
+        vertical=vertical_requested,
+        start_seconds=(
+            selected_range.start_seconds if selected_range else None
+        ),
+        end_seconds=(
+            selected_range.end_seconds if selected_range else None
+        ),
+    )
     print(f"      {video.title} ({video.duration:.0f}s) -> {video.path}")
     progress.emit(stage="downloaded", video_id=video.video_id, title=video.title, duration=video.duration)
 
@@ -317,7 +352,7 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False) -> l
         video.video_id,
         title=video.title,
         channel_name=video.channel,
-        duration=video.duration,
+        duration=video.source_duration or video.duration,
     )
     # Where it came from, so the clips can point back to it. An uploaded file
     # records its original link (if the user gave one) at upload instead.
@@ -380,7 +415,7 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False) -> l
         print(f"      (creator tagging failed: {e})")
     # Shorts made before, not just "done": a Longform run marks a video done
     # too, and its Shorts are still to be made (#98).
-    if db.shorts_made(video.video_id) and not force:
+    if selected_range is None and db.shorts_made(video.video_id) and not force:
         print("      Already processed (Shorts made before). Use --force to redo.")
         return []
     db.set_video_status(video.video_id, "downloaded")
@@ -439,7 +474,17 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False) -> l
         try:
             from analysis.hype import audience_signals
 
-            curve, messages = audience_signals(url, video.video_id, video.duration)
+            curve, messages = audience_signals(
+                url,
+                video.video_id,
+                video.duration,
+                start_seconds=(
+                    selected_range.start_seconds if selected_range else None
+                ),
+                end_seconds=(
+                    selected_range.end_seconds if selected_range else None
+                ),
+            )
             if curve is not None:
                 hype_out["curve"] = curve
             # What chat said, for a gaming stream's reading of its reactions.
@@ -503,11 +548,12 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False) -> l
         language=None if forced_lang == "auto" else forced_lang,
         online=online_transcription(config),
         **({"hotwords": hint} if hint else {}),
+        cache_id=video.range_key or video.video_id,
     )
     from transcription.transcriber import detected_language
 
     content_lang = forced_lang if forced_lang != "auto" else detected_language(
-        video.video_id, data_dir / "transcripts"
+        video.video_id, data_dir / "transcripts", cache_id=video.range_key or video.video_id,
     )
     if content_lang != "en":
         print(f"      Content language: {content_lang}")
@@ -649,6 +695,10 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False) -> l
         / _safe_name(video.channel, "unknown-channel")
         / f"{_safe_name(video.title, video.video_id)} [{video.video_id}]"
     )
+    # Each selected range gets its own output directory because clip
+    # filenames use segment-relative timestamps.
+    if video.range_key:
+        clip_dir = clip_dir / video.range_key
     # Titles/descriptions/hashtags for ALL clips in a few batched LLM calls
     # (one call per clip made long streams crawl through analysis).
     print(f"      Writing titles & hashtags for {len(candidates)} clip(s) (batched)...")
@@ -793,8 +843,17 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False) -> l
                 print(f"      Render failed for {where}: {reason}")
             return
         made_seconds[str(final_path)] = seconds
-        clip = _register_clip(db, video.video_id, candidate, final_path, meta,
-                              render_opts_json, config)
+        clip = _register_clip(
+            db,
+            video.video_id,
+            candidate,
+            final_path,
+            meta,
+            render_opts_json,
+            config,
+            source_offset=video.source_offset,
+            range_key=video.range_key,
+        )
         if clip:
             rendered.append(clip)
         made.append(clip or RenderedClip(source_video_id=video.video_id, candidate=candidate, path=final_path))
@@ -849,8 +908,22 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False) -> l
     # A match's story reels, when asked for (sports/core/reels.py): joined
     # from the clips just rendered.
     if sport_profile is not None and made and (sport_profile.option or {}).get("reels"):
-        rendered += _sport_reels(db, video.video_id, sport_profile, made, clip_dir, config, segments,
-                                 made_seconds=made_seconds)
+        if video.range_key is None:
+            rendered += _sport_reels(
+                db,
+                video.video_id,
+                sport_profile,
+                made,
+                clip_dir,
+                config,
+                segments,
+                made_seconds=made_seconds,
+            )
+        else:
+            print(
+                "      Sports story reels skipped for selected ranges "
+                "(range-specific reel identity is not implemented yet)"
+            )
 
     elapsed = time.monotonic() - started
     db.set_process_seconds(video.video_id, elapsed)
@@ -1330,15 +1403,137 @@ def _listening_for(config: dict, video, url: str) -> str | None:
     return sports.hotwords(config, video)
 
 
-def _cached_or_download(url: str, data_dir: Path, db: StateDB, vertical: bool = False):
-    """Reprocessing must never depend on the platform being reachable: when
-    the source file is already on disk, use it (with title/channel from the
-    DB) instead of re-contacting YouTube/Twitch — which can rate-limit or
-    bot-block repeat requests."""
+def _cached_or_download(
+    url: str,
+    data_dir: Path,
+    db: StateDB,
+    vertical: bool = False,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+):
+    """Reuse cached full videos or individual YouTube VOD ranges."""
     from core.models import DownloadedVideo
     from sources import dispatch
 
     source, video_id = dispatch.identify(url)
+
+    # A range is a separate source asset, not the full-video cache entry.
+    selected_range = None
+    if start_seconds is not None or end_seconds is not None:
+        from core.video_range import make_range_key, normalize_video_range
+
+        selected_range = normalize_video_range(start_seconds, end_seconds)
+
+        if source != "youtube":
+            raise ValueError("Time-range processing is supported for YouTube VODs only.")
+
+        if vertical:
+            raise ValueError("Time-range processing cannot be combined with Vertical Live.")
+
+        range_key = make_range_key(video_id, selected_range)
+
+        # Reuse a previously downloaded range only when both its database
+        # record and its actual file are available.
+        range_row = db.get_video_range(range_key)
+        if range_row:
+            stored_path = (range_row["path"] or "").strip()
+
+            if stored_path:
+                cached_range = Path(stored_path)
+
+                if cached_range.is_file():
+                    video_row = db.conn.execute(
+                        """
+                        SELECT title, channel_name, duration
+                        FROM videos
+                        WHERE video_id = ?
+                        """,
+                        (video_id,),
+                    ).fetchone()
+
+                    title = (
+                        video_row["title"]
+                        if video_row and video_row["title"]
+                        else video_id
+                    )
+                    channel = (
+                        video_row["channel_name"]
+                        if video_row and video_row["channel_name"]
+                        else ""
+                    )
+                    source_duration = (
+                        float(video_row["duration"] or 0)
+                        if video_row
+                        else 0.0
+                    )
+                    duration = float(range_row["duration"] or 0)
+
+                    # Recover the segment duration if an older or incomplete
+                    # database record does not contain it.
+                    if duration <= 0:
+                        import subprocess
+
+                        probe = subprocess.run(
+                            [
+                                ffprobe(),
+                                "-v", "error",
+                                "-show_entries", "format=duration",
+                                "-of", "csv=p=0",
+                                str(cached_range),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        )
+                        duration = float(probe.stdout.strip() or 0)
+
+                    print("      Requested range already downloaded — skipping the download")
+
+                    return DownloadedVideo(
+                        video_id=video_id,
+                        title=title,
+                        path=cached_range,
+                        duration=duration,
+                        channel=channel,
+                        source_offset=selected_range.start_seconds,
+                        source_duration=source_duration,
+                        range_key=range_key,
+                    )
+
+        # No usable cached range exists. Download only the requested interval.
+        fresh = dispatch.download(
+            url,
+            data_dir / "downloads",
+            vertical=False,
+            start_seconds=selected_range.start_seconds,
+            end_seconds=selected_range.end_seconds,
+        )
+
+        # Register the original VOD first because video_ranges references
+        # videos(video_id) through a foreign key.
+        db.upsert_video(
+            video_id,
+            title=fresh.title or video_id,
+            channel_name=fresh.channel or "",
+            duration=float(fresh.source_duration or 0),
+        )
+
+        # Store the segment independently from the full-video cache.
+        db.upsert_video_range(
+            range_key=range_key,
+            video_id=video_id,
+            start_s=selected_range.start_seconds,
+            end_s=selected_range.end_seconds,
+            path=str(fresh.path),
+            duration=float(fresh.duration),
+        )
+
+        return fresh
+
+    # ---------------------------------------------------------------
+    # Existing full-video / Vertical Live caching behavior
+    # ---------------------------------------------------------------
+
     # Vertical Live keeps its own copy (sources/vertical.py): the horizontal
     # file of the same video must never stand in for the vertical one. An
     # uploaded file is what it is, so it has only the one copy.
@@ -1348,8 +1543,13 @@ def _cached_or_download(url: str, data_dir: Path, db: StateDB, vertical: bool = 
         cached = cached_source(data_dir / "downloads", f"{video_id}{SUFFIX}")
     else:
         cached = cached_source(data_dir / "downloads", video_id)
+
     if cached is None:
-        return dispatch.download(url, data_dir / "downloads", vertical=vertical)
+        return dispatch.download(
+            url,
+            data_dir / "downloads",
+            vertical=vertical,
+        )
 
     if source == "local":
         # A copy whose import was stopped part-way has no index and cannot be
@@ -1373,14 +1573,30 @@ def _cached_or_download(url: str, data_dir: Path, db: StateDB, vertical: bool = 
     # 25-min video slower than a 2-hour H.264 VOD. Swap for H.264 while the
     # platform is reachable; otherwise the slow cached copy still works.
     codec = subprocess.run(
-        [ffprobe(), "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(cached)],
-        capture_output=True, text=True,
+        [
+            ffprobe(),
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name",
+            "-of", "csv=p=0",
+            str(cached),
+        ],
+        capture_output=True,
+        text=True,
     ).stdout.strip()
-    if codec in ("av1", "vp9") and source != "local":  # a file from the PC has nowhere to come from again
-        print(f"      Cached source is {codec} (slow to decode) — re-downloading as H.264")
+
+    if codec in ("av1", "vp9") and source != "local":
+        print(
+            f"      Cached source is {codec} (slow to decode) — "
+            "re-downloading as H.264"
+        )
         try:
-            fresh = dispatch.download(url, data_dir / "downloads", vertical=vertical)
+            fresh = dispatch.download(
+                url,
+                data_dir / "downloads",
+                vertical=vertical,
+            )
+
             # The replacement usually lands as .mp4 while the slow copy was
             # .webm, and yt-dlp writes the new name rather than overwriting
             # the old one — so without this the video is on disk twice, at a
@@ -1388,13 +1604,16 @@ def _cached_or_download(url: str, data_dir: Path, db: StateDB, vertical: bool = 
             if fresh.path.resolve() != cached.resolve() and cached.exists():
                 discard(cached)
                 print(f"      Removed the superseded {cached.suffix} copy")
+
             return fresh
         except Exception:
             print("      Re-download failed — using the cached copy")
 
     row = db.conn.execute(
-        "SELECT title, channel_name FROM videos WHERE video_id = ?", (video_id,)
+        "SELECT title, channel_name FROM videos WHERE video_id = ?",
+        (video_id,),
     ).fetchone()
+
     title = (row["title"] if row and row["title"] else "") or ""
     channel = (row["channel_name"] if row else "") or ""
 
@@ -1409,24 +1628,40 @@ def _cached_or_download(url: str, data_dir: Path, db: StateDB, vertical: bool = 
             fetched_title, fetched_channel = dispatch.metadata(url)
             title = title if title and title != video_id else fetched_title
             channel = channel or fetched_channel
-            if row and (title != (row["title"] or "") or channel != (row["channel_name"] or "")):
+
+            if row and (
+                title != (row["title"] or "")
+                or channel != (row["channel_name"] or "")
+            ):
                 db.conn.execute(
-                    "UPDATE videos SET title = ?, channel_name = ? WHERE video_id = ?",
+                    """
+                    UPDATE videos
+                    SET title = ?, channel_name = ?
+                    WHERE video_id = ?
+                    """,
                     (title, channel, video_id),
                 )
                 db.conn.commit()
+
         except Exception as e:
-            # Offline, rate-limited, or a local upload. The whole point of this
-            # branch is that reprocessing works without the platform, so this
-            # stays non-fatal and the ID remains the fallback.
             print(f"      (could not fetch title/channel: {e})")
 
     probe = subprocess.run(
-        [ffprobe(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(cached)],
-        capture_output=True, text=True,
+        [
+            ffprobe(),
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "csv=p=0",
+            str(cached),
+        ],
+        capture_output=True,
+        text=True,
     )
+
     duration = float(probe.stdout.strip() or 0)
+
     print("      Source already downloaded — skipping the download")
+
     return DownloadedVideo(
         video_id=video_id,
         title=title or video_id,
@@ -1434,7 +1669,6 @@ def _cached_or_download(url: str, data_dir: Path, db: StateDB, vertical: bool = 
         duration=duration,
         channel=channel,
     )
-
 
 def _safe_name(name: str, fallback: str) -> str:
     """Make a name safe as a Windows folder: strip reserved characters,
@@ -2000,6 +2234,8 @@ def _register_clip(
     meta: ClipMetadata,
     render_opts_json: str,
     config: dict | None = None,
+    source_offset: float = 0.0,
+    range_key: str | None = None,
 ) -> RenderedClip | None:
     """DB write for one rendered clip. Main thread only (sqlite connections
     are not shareable across threads).
@@ -2011,10 +2247,14 @@ def _register_clip(
     renderer silently left two of the four longform profiles with no end card.
     Hooking the funnel means a mode added later cannot miss it either.
     """
+    # Rendering uses segment-relative timestamps. Database records use
+    # positions on the original VOD timeline.
+    stored_start = round(candidate.start + source_offset, 2)
+    stored_end = round(candidate.end + source_offset, 2)
     clip_id = db.add_clip(
         video_id,
-        candidate.start,
-        candidate.end,
+        stored_start,
+        stored_end,
         candidate.score,
         candidate.hook,
         path=str(final_path),
@@ -2024,16 +2264,21 @@ def _register_clip(
         hashtags=json.dumps(meta.hashtags),
         scores=json.dumps(candidate.subscores or {}),
         render_opts=render_opts_json,
+        range_key=range_key,
     )
     if clip_id is None:
         # Same window already in the DB (re-run): point the existing row at
         # the fresh render and updated scores.
         row = db.conn.execute(
             "SELECT id FROM clips WHERE video_id = ? AND start_s = ? AND end_s = ?",
-            (video_id, round(candidate.start, 2), round(candidate.end, 2)),
+            (video_id, stored_start, stored_end),
         ).fetchone()
         if row:
-            fresh = {"path": str(final_path), "scores": json.dumps(candidate.subscores or {})}
+            fresh = {
+                "path": str(final_path),
+                "scores": json.dumps(candidate.subscores or {}),
+                "range_key": range_key,
+            }
             rendered = json.loads(render_opts_json) if render_opts_json else {}
             existing = db.get_clip(row["id"])
             kept = json.loads(existing["render_opts"]) if existing and existing["render_opts"] else {}

@@ -54,7 +54,7 @@ _SENTENCE_END = re.compile(r"[.!?…。！？]['\")\]]*$")
 
 
 def transcribe(video_path: Path, video_id: str, transcript_dir: Path, online: dict,
-               language: str | None = None) -> list[Segment]:
+               language: str | None = None, cache_id: str | None = None) -> list[Segment]:
     provider = str(online.get("backend") or "")
     spec = get(provider)
     if spec is None or not spec.stt:
@@ -102,9 +102,17 @@ def transcribe(video_path: Path, video_id: str, transcript_dir: Path, online: di
     segments = group_words(words)
     lang = (language or normalize_language(detected) or "en").lower()
     transcript_dir.mkdir(parents=True, exist_ok=True)
-    payload = {"video_id": video_id, "language": lang, "source": f"{provider}/{model}",
-               "segments": [vars(s) for s in segments]}
-    (transcript_dir / f"{video_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+    cache_id = cache_id or video_id
+    payload = {
+        "video_id": video_id,
+        "cache_id": cache_id,
+        "language": lang,
+        "source": f"{provider}/{model}",
+        "segments": [vars(s) for s in segments],
+    }
+    (transcript_dir / f"{cache_id}.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
     # The repetition guard runs in transcriber.transcribe(), on these the same
     # as on a local transcript; importing it here would make a cycle.
     print(f"      {len(segments)} segments ({lang})")

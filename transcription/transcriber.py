@@ -194,6 +194,7 @@ def transcribe(
     language: str | None = None,
     online: dict | None = None,
     hotwords: str | None = None,
+    cache_id: str | None = None,
 ) -> list[Segment]:
     """language: force a transcription language (ISO code like 'es');
     None = Whisper auto-detects. The detected/forced language is cached in
@@ -207,7 +208,8 @@ def transcribe(
     given when it hears them (a basketball video's players, sports.hotwords).
     None for every other job, which is transcribed as always."""
     transcript_dir.mkdir(parents=True, exist_ok=True)
-    cache_path = transcript_dir / f"{video_id}.json"
+    cache_id = cache_id or video_id
+    cache_path = transcript_dir / f"{cache_id}.json"
 
     if cache_path.exists():
         print(f"  Using cached transcript: {cache_path}")
@@ -222,7 +224,7 @@ def transcribe(
     if online and str(online.get("backend") or "local") != "local":
         from transcription import cloud
 
-        segments = cloud.transcribe(video_path, video_id, transcript_dir, online, language=language)
+        segments = cloud.transcribe(video_path, video_id, transcript_dir, online, language=language, cache_id=cache_id)
         _collapse_repetition_loops(segments)
         return segments
 
@@ -251,6 +253,7 @@ def transcribe(
                 "video_id": video_id,
                 "language": info.language,
                 "segments": [vars(s) for s in segments],
+                "cache_id": cache_id,
             },
             ensure_ascii=False,
             indent=2,
@@ -318,10 +321,11 @@ def _collapse_repetition_loops(segments: list[Segment]) -> int:
     return collapsed
 
 
-def detected_language(video_id: str, transcript_dir: Path) -> str:
+def detected_language( video_id: str, transcript_dir: Path, cache_id: str | None = None) -> str:
     """ISO language code from the cached transcript ('en' when unknown)."""
     try:
-        data = json.loads((transcript_dir / f"{video_id}.json").read_text(encoding="utf-8"))
+        name = cache_id or video_id
+        data = json.loads((transcript_dir / f"{name}.json").read_text(encoding="utf-8"))
         return (data.get("language") or "en").lower()
     except Exception:
         return "en"

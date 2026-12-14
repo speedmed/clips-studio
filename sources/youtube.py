@@ -252,3 +252,177 @@ def download(url: str, output_dir: Path, vertical: bool = False) -> DownloadedVi
         games=games_from_info(info, "youtube"),
         description=str(info.get("description") or ""),
     )
+
+
+def download_range(url: str, output_dir: Path, start_seconds: float, end_seconds: float,) -> DownloadedVideo:
+    """Download only a selected HLS interval from an archived YouTube VOD."""
+    import math
+    import subprocess
+
+    from core.binaries import ffprobe
+    from core.video_range import make_range_key, normalize_video_range
+    from yt_dlp.utils import download_range_func
+
+    selected_range = normalize_video_range(start_seconds, end_seconds)
+    if selected_range is None:
+        raise ValueError("A start and end time are required for range downloading")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Request the default YouTube players plus web_safari.
+    # web_safari exposed HLS formats that the default clients omitted
+    # for our tested archived livestream.
+    youtube_extractor_args = {
+        "youtube": {
+            "player_client": ["default", "web_safari"],
+        }
+    }
+    # Fetch original VOD metadata and available formats without downloading media.
+    with _friendly_errors():
+        probe_info = extract_info(
+            url,
+            {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "noplaylist": True,
+                "extractor_args": youtube_extractor_args,
+            },
+        )
+
+    if probe_info.get("is_live") or probe_info.get("live_status") == "is_live":
+        raise ValueError("Range downloading requires an archived YouTube VOD.")
+
+    video_id = probe_info.get("id")
+    if not video_id:
+        raise ValueError("YouTube did not return a valid video ID.")
+
+    original_duration = float(probe_info.get("duration") or 0)
+    if not math.isfinite(original_duration) or original_duration <= 0:
+        raise ValueError("Could not determine the original VOD duration.")
+
+    if selected_range.end_seconds > original_duration:
+        raise ValueError(
+            f"Requested range ends at {selected_range.end_seconds:.3f}s, "
+            f"but the VOD duration is {original_duration:.3f}s."
+        )
+
+    # Only use combined H.264 HLS formats. This avoids DASH seeking and
+    # avoids a second audio stream download or unnecessary codec conversion.
+    eligible = []
+    for fmt in probe_info.get("formats") or []:
+        protocol = str(fmt.get("protocol") or "").lower()
+        vcodec = str(fmt.get("vcodec") or "").lower()
+        acodec = str(fmt.get("acodec") or "").lower()
+        height = fmt.get("height")
+
+        if not protocol.startswith("m3u8"):
+            continue
+        if not vcodec.startswith("avc1"):
+            continue
+        if acodec in ("", "none"):
+            continue
+        if not fmt.get("format_id") or not height or int(height) > 1080:
+            continue
+
+        eligible.append(fmt)
+
+    if not eligible:
+        raise ValueError(
+            "This VOD has no combined H.264 HLS format at or below 1080p. "
+            "Range extraction was refused rather than downloading the full VOD."
+        )
+
+    def quality(fmt):
+        return (
+            int(fmt.get("height") or 0),
+            float(fmt.get("fps") or 0),
+            float(fmt.get("tbr") or 0),
+        )
+
+    chosen = max(eligible, key=quality)
+    format_id = str(chosen["format_id"])
+
+    range_key = make_range_key(video_id, selected_range)
+    if range_key is None:
+        raise RuntimeError("Could not create the selected range identity.")
+
+    print(
+        f"      Selective HLS download: {selected_range.start_seconds:.3f}–"
+        f"{selected_range.end_seconds:.3f}s | "
+        f"{chosen.get('height')}p | format {format_id}"
+    )
+
+    # download_ranges is yt-dlp's Python API for time-range extraction.
+    # force_keyframes_at_cuts=False preserves stream-copy behavior.
+    opts = {
+        "format": format_id,
+        "extractor_args": youtube_extractor_args,
+        "download_ranges": download_range_func(
+            [],
+            [(selected_range.start_seconds, selected_range.end_seconds)],
+        ),
+        "force_keyframes_at_cuts": False,
+        "merge_output_format": "mp4",
+        "outtmpl": str(output_dir / f"{range_key}.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "progress": True,
+        **progress_opts(video_id),
+    }
+
+    try:
+        with _friendly_errors():
+            extract_info(url, opts, download=True)
+    except yt_dlp.utils.DownloadError:
+        raise
+
+    # Do not accept partial-download files as completed output.
+    matches = [
+        path for path in output_dir.glob(f"{range_key}.*")
+        if path.is_file() and not path.name.endswith((".part", ".ytdl"))
+    ]
+    if not matches:
+        raise FileNotFoundError(
+            f"yt-dlp completed without producing a range file for {range_key}"
+        )
+
+    path = matches[0]
+
+    # Verify the result and record its actual duration, not the requested
+    # duration (HLS segment boundaries can make them differ slightly).
+    result = subprocess.run(
+        [
+            ffprobe(),
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"Could not verify the downloaded range: {result.stderr[:300]}")
+
+    try:
+        actual_duration = float(result.stdout.strip())
+    except ValueError as e:
+        raise ValueError("The downloaded range has no readable duration.") from e
+
+    if not math.isfinite(actual_duration) or actual_duration <= 0:
+        raise ValueError("The downloaded range is empty or invalid.")
+
+    return DownloadedVideo(
+        video_id=video_id,
+        title=probe_info.get("title") or video_id,
+        path=path,
+        duration=actual_duration,
+        channel=probe_info.get("channel") or probe_info.get("uploader") or "",
+        games=games_from_info(probe_info, "youtube"),
+        description=str(probe_info.get("description") or ""),
+        source_offset=selected_range.start_seconds,
+        source_duration=original_duration,
+        range_key=range_key,
+    )

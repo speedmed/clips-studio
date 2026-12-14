@@ -41,6 +41,8 @@ API_VERSION = 1
 class JobIn(BaseModel):
     whole: bool | None = None  # one candidate spanning the measured source
     url: str
+    start_seconds: float | None = None
+    end_seconds: float | None = None
     force: bool = False
     max_clips: int | None = None  # per-job override of clips.max_clips_per_video
     caption_style: dict | None = None  # style applied to every clip of this job
@@ -85,6 +87,8 @@ class JobPatch(BaseModel):
     of its clips one way and the rest another."""
 
     whole: bool | None = None
+    start_seconds: float | None = None
+    end_seconds: float | None = None
     max_clips: int | None = None
     caption_style: dict | None = None
     captions: bool | None = None
@@ -122,6 +126,8 @@ class BatchItemIn(BaseModel):
 
     whole: bool | None = None
     url: str
+    start_seconds: float | None = None
+    end_seconds: float | None = None
     force: bool = False
     max_clips: int | None = None
     caption_style: dict | None = None
@@ -596,10 +602,73 @@ def _process_options(body, into: dict | None = None, data_dir: Path | None = Non
         payload["webhook_url"] = body.webhook_url
         if getattr(body, "webhook_secret", None):
             payload["webhook_secret"] = body.webhook_secret
+
+    # Optional YouTube VOD range. Both values are stored in seconds
+    # relative to the original VOD.
+    for key in ("start_seconds", "end_seconds"):
+        value = getattr(body, key, None)
+        if value is not None:
+            payload[key] = value
     # Explicit "back to the default" — an absent field means unchanged, so a
     # toggle being switched off needs to say so.
-    for key in getattr(body, "clear", []) or []:
+    clear_keys = set(getattr(body, "clear", []) or [])
+    range_fields = {"start_seconds", "end_seconds"}
+
+    range_clear = bool(clear_keys.intersection(range_fields))
+
+    if range_clear and (
+        getattr(body, "start_seconds", None) is not None
+        or getattr(body, "end_seconds", None) is not None
+    ):
+        raise HTTPException(
+            400,
+            "Cannot clear a video range and set a new range in the same request."
+        )
+
+    for key in clear_keys:
         payload.pop(key, None)
+
+    if range_clear:
+        payload.pop("start_seconds", None)
+        payload.pop("end_seconds", None)
+
+    # Validate the effective range after merging existing job settings.
+    from core.video_range import normalize_video_range
+
+    try:
+        selected_range = normalize_video_range(
+            payload.get("start_seconds"),
+            payload.get("end_seconds"),
+        )
+    except ValueError as e:
+        raise HTTPException(400, f"Invalid video range: {e}") from e
+
+    if selected_range is None:
+        payload.pop("start_seconds", None)
+        payload.pop("end_seconds", None)
+    else:
+        if payload.get("longform"):
+            raise HTTPException(
+                400,
+                "YouTube range processing is not yet supported with Longform."
+            )
+
+        from sources.dispatch import identify
+
+        try:
+            source, _ = identify(payload.get("url", ""))
+        except Exception as e:
+            raise HTTPException(400, f"Could not identify range source: {e}") from e
+
+        if source != "youtube":
+            raise HTTPException(
+                400,
+                "Time-range processing is currently supported for YouTube VODs only."
+            )
+
+        payload["start_seconds"] = selected_range.start_seconds
+        payload["end_seconds"] = selected_range.end_seconds
+
     if payload.get("whole") and any(payload.get(key) for key in
                                     ("longform", "long_clips", "sport", "pipeline", "rate", "edit")):
         raise HTTPException(400, "Whole clips can't be combined with Longform, long clips, Sports, a pipeline, Rate or Suggest edits.")
@@ -1002,9 +1071,11 @@ def create_app(config: dict, settings_path: Path) -> FastAPI:
         from sources.dispatch import identify
 
         vid = ""
+        has_range = (body.start_seconds is not None or body.end_seconds is not None)
+
         if not body.force and not body.longform:
             _, vid = identify(body.url)
-            if vid:
+            if vid and not has_range:
                 d0 = db()
                 try:
                     made = d0.shorts_made(vid)
@@ -1026,7 +1097,15 @@ def create_app(config: dict, settings_path: Path) -> FastAPI:
             # Same video already waiting or running: with a queue the likely
             # mistake is pasting a link twice into a batch, and processing it
             # twice costs an hour and produces duplicate clips.
-            existing = queue.duplicate_of(d, vid) if vid else None
+            existing = (
+                queue.duplicate_of(
+                    d,
+                    vid,
+                    payload.get("start_seconds"),
+                    payload.get("end_seconds"),
+                )
+                if vid else None
+            )
             if existing is not None:
                 return {"job_id": None, "already_queued": True, "video_id": vid,
                         "queued_job_id": existing}
@@ -1340,32 +1419,83 @@ def create_app(config: dict, settings_path: Path) -> FastAPI:
                 try:
                     _, vid = identify(url)
                 except Exception as e:
-                    skipped.append({"url": url, "reason": "unrecognized", "detail": str(e)[:200]})
+                    skipped.append({
+                        "url": url,
+                        "reason": "unrecognized",
+                        "detail": str(e)[:200],
+                    })
                     continue
-                if vid and not item.force:
-                    # As POST /jobs: Longform output of a processed video is
-                    # the normal case, and Shorts of a Longform-only one too.
-                    if not item.longform and d.shorts_made(vid):
-                        skipped.append({"url": url, "reason": "already_processed", "video_id": vid})
-                        continue
-                    if queue.duplicate_of(d, vid) is not None:
-                        skipped.append({"url": url, "reason": "already_queued", "video_id": vid})
-                        continue
-                # Enforced here as well as in the UI: the cap is a real limit,
-                # not a disabled button. Reported per item so the videos that
-                # do fit are still queued.
-                if queue.capacity(d) <= 0:
-                    skipped.append({"url": url, "reason": "queue_full"})
-                    continue
-                # Same builder as POST /jobs and PATCH, so this row's options
-                # get the identical clamps and filter validation.
+
+                # Build and validate the complete job payload before checking
+                # duplicates, because the selected range is part of its identity.
                 try:
-                    payload = _process_options(item, {"url": url, "force": item.force}, data_dir=data_dir)
+                    payload = _process_options(
+                        item,
+                        {"url": url, "force": item.force},
+                        data_dir=data_dir,
+                    )
                 except HTTPException as e:
-                    skipped.append({"url": url, "reason": "bad_option", "detail": str(e.detail)[:200]})
+                    skipped.append({
+                        "url": url,
+                        "reason": "bad_option",
+                        "detail": str(e.detail)[:200],
+                    })
                     continue
-                job_id = d.add_job("process", json.dumps(payload), video_id=vid or "")
-                created.append({"url": url, "job_id": job_id, "video_id": vid or ""})
+
+                has_range = payload.get("start_seconds") is not None
+
+                if vid:
+                    # A previously completed full-VOD job must not prevent
+                    # processing a new selected range.
+                    if (
+                        not item.force
+                        and not item.longform
+                        and not has_range
+                        and d.shorts_made(vid)
+                    ):
+                        skipped.append({
+                            "url": url,
+                            "reason": "already_processed",
+                            "video_id": vid,
+                        })
+                        continue
+
+                    # Identical ranges are duplicates; different ranges
+                    # of the same VOD are allowed.
+                    existing = queue.duplicate_of(
+                        d,
+                        vid,
+                        payload.get("start_seconds"),
+                        payload.get("end_seconds"),
+                    )
+
+                    if existing is not None:
+                        skipped.append({
+                            "url": url,
+                            "reason": "already_queued",
+                            "video_id": vid,
+                        })
+                        continue
+
+                # Enforced for every item, so videos that fit can still
+                # be queued when the batch exceeds available capacity.
+                if queue.capacity(d) <= 0:
+                    skipped.append({
+                        "url": url,
+                        "reason": "queue_full",
+                    })
+                    continue
+
+                job_id = d.add_job(
+                    "process",
+                    json.dumps(payload),
+                    video_id=vid or "",
+                )
+                created.append({
+                    "url": url,
+                    "job_id": job_id,
+                    "video_id": vid or "",
+                })
         finally:
             d.close()
         if created:

@@ -75,6 +75,18 @@ def set_cookies(value, data_dir) -> None:
 def cookies() -> str:
     return _cookies
 
+def chat_downloader_cookie_file() -> str | None:
+    """Return the configured YouTube cookies.txt path for Chat Downloader."""
+    if _cookies != "file":
+        return None
+
+    if _cookie_file is None or not _cookie_file.is_file():
+        raise FileNotFoundError(
+            "YouTube cookies.txt is missing. Re-select the cookie file "
+            "in Settings → Advanced settings."
+        )
+
+    return str(_cookie_file)
 
 def cookies_text_ok(text: str) -> bool:
     """Whether `text` is a cookies.txt yt-dlp will load: its very first line
@@ -98,7 +110,25 @@ def _signed_in(opts: dict):
     from core.binaries import quickjs
 
     qjs = quickjs()
-    signed = {**opts, "js_runtimes": {"quickjs": {"path": qjs} if Path(qjs).is_file() else {}}}
+
+    qjs_path = (
+        str(Path(qjs).resolve())
+        if Path(qjs).is_file()
+        else shutil.which(qjs)
+    )
+    deno_path = shutil.which("deno")
+
+    if qjs_path:
+        js_runtimes = {"quickjs": {"path": qjs_path}}
+    elif deno_path:
+        js_runtimes = {"deno": {"path": deno_path}}
+    else:
+        raise yt_dlp.utils.DownloadError(
+            "YouTube authentication requires a JavaScript runtime. "
+            "Install Deno or provide the bundled QuickJS executable."
+        )
+
+    signed = {**opts, "js_runtimes": js_runtimes}
     if _cookies == "firefox":
         yield {**signed, "cookiesfrombrowser": ("firefox",)}
         return

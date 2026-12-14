@@ -23,6 +23,14 @@ class DownloadedVideo:
     # The video's own description, when the platform gives one (YouTube): the
     # names a sport tells Whisper to listen for (sports.hotwords).
     description: str = ""
+    # Original VOD position corresponding to the start of this downloaded file.
+    source_offset: float = 0.0
+
+    # Duration of the original VOD, not the downloaded segment.
+    source_duration: float = 0.0
+
+    # Stable identity of the selected range; None for full-video downloads.
+    range_key: str | None = None
 
 
 @dataclass

@@ -29,6 +29,7 @@ Invariants worth keeping:
 
 import json
 from statistics import median
+from core.video_range import range_key_for
 
 PAUSED_KEY = "queue_paused"
 
@@ -77,14 +78,45 @@ def set_paused(db, paused: bool) -> None:
 # ---- enqueue --------------------------------------------------------------
 
 
-def duplicate_of(db, video_id: str) -> int | None:
-    """The id of a job already queued or running for this video, if any.
+def duplicate_of(
+    db,
+    video_id: str,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+) -> int | None:
+    """Find an active duplicate, distinguishing different ranges of a VOD.
 
-    The old single-video flow only guarded against re-processing something
-    already `done`. With a real queue the likelier mistake is pasting the same
-    link twice into a batch and quietly processing it twice."""
-    row = db.job_for_video(video_id, LIVE)
-    return row["id"] if row else None
+    A full-video job conflicts with every range of the same VOD.
+    A ranged job conflicts with the same range, but not a different range.
+    """
+    if not video_id:
+        return None
+
+    requested_key = range_key_for(
+        video_id, start_seconds, end_seconds
+    )
+
+    for row in db.jobs_for_video(video_id, LIVE):
+        try:
+            payload = json.loads(row["payload"] or "{}")
+            existing_key = payload.get("range_key")
+
+            # Support jobs created before range_key was added.
+            if not existing_key:
+                existing_key = range_key_for(
+                    video_id,
+                    payload.get("start_seconds"),
+                    payload.get("end_seconds"),
+                )
+        except (ValueError, TypeError, json.JSONDecodeError):
+            # Malformed legacy payload: conservatively treat as full-video.
+            existing_key = None
+
+        # Full video conflicts with everything; otherwise exact range match.
+        if requested_key is None or existing_key is None or requested_key == existing_key:
+            return row["id"]
+
+    return None
 
 
 def enqueue(db, type_: str, payload: dict, video_id: str = "", title: str = "") -> int:
