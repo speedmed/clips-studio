@@ -254,6 +254,7 @@ def download(url: str, output_dir: Path, vertical: bool = False) -> DownloadedVi
     )
 
 
+
 def download_range(url: str, output_dir: Path, start_seconds: float, end_seconds: float,) -> DownloadedVideo:
     """Download only a selected HLS interval from an archived YouTube VOD."""
     import math
@@ -261,6 +262,7 @@ def download_range(url: str, output_dir: Path, start_seconds: float, end_seconds
 
     from core.binaries import ffprobe
     from core.video_range import make_range_key, normalize_video_range
+    from sources.ytdlp_common import _signed_in
     from yt_dlp.utils import download_range_func
 
     selected_range = normalize_video_range(start_seconds, end_seconds)
@@ -268,26 +270,24 @@ def download_range(url: str, output_dir: Path, start_seconds: float, end_seconds
         raise ValueError("A start and end time are required for range downloading")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    # Request the default YouTube players plus web_safari.
-    # web_safari exposed HLS formats that the default clients omitted
-    # for our tested archived livestream.
+
     youtube_extractor_args = {
         "youtube": {
             "player_client": ["default", "web_safari"],
         }
     }
-    # Fetch original VOD metadata and available formats without downloading media.
+
+    probe_options = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "extractor_args": youtube_extractor_args,
+    }
+
+    # First attempt: ordinary extraction.
     with _friendly_errors():
-        probe_info = extract_info(
-            url,
-            {
-                "quiet": True,
-                "no_warnings": True,
-                "skip_download": True,
-                "noplaylist": True,
-                "extractor_args": youtube_extractor_args,
-            },
-        )
+        probe_info = extract_info(url, probe_options)
 
     if probe_info.get("is_live") or probe_info.get("live_status") == "is_live":
         raise ValueError("Range downloading requires an archived YouTube VOD.")
@@ -296,7 +296,61 @@ def download_range(url: str, output_dir: Path, start_seconds: float, end_seconds
     if not video_id:
         raise ValueError("YouTube did not return a valid video ID.")
 
+    def eligible_hls_formats(info):
+        eligible = []
+
+        for fmt in info.get("formats") or []:
+            protocol = str(fmt.get("protocol") or "").lower()
+            vcodec = str(fmt.get("vcodec") or "").lower()
+            acodec = str(fmt.get("acodec") or "").lower()
+            height = fmt.get("height")
+
+            if not protocol.startswith("m3u8"):
+                continue
+            if not vcodec.startswith("avc1"):
+                continue
+            if acodec in ("", "none"):
+                continue
+            if not fmt.get("format_id") or not height or int(height) > 1080:
+                continue
+
+            eligible.append(fmt)
+
+        return eligible
+
+    eligible = eligible_hls_formats(probe_info)
+    authenticated = False
+
+    # Second attempt: if ordinary extraction succeeded but did not expose
+    # a suitable combined format, explicitly retry with configured cookies.
+    if not eligible and cookies():
+        print(
+            "      No suitable combined HLS formats found anonymously; "
+            "retrying metadata extraction with YouTube cookies."
+        )
+
+        with _friendly_errors():
+            with _signed_in(probe_options) as signed_options:
+                with yt_dlp.YoutubeDL(signed_options) as ydl:
+                    signed_info = ydl.extract_info(url, download=False)
+
+        if signed_info.get("id") != video_id:
+            raise ValueError(
+                "Authenticated extraction returned a different video ID."
+            )
+
+        probe_info = signed_info
+        eligible = eligible_hls_formats(probe_info)
+        authenticated = True
+
+    if not eligible:
+        raise ValueError(
+            "This VOD has no combined H.264 HLS format at or below 1080p. "
+            "Range extraction was refused rather than downloading the full VOD."
+        )
+
     original_duration = float(probe_info.get("duration") or 0)
+
     if not math.isfinite(original_duration) or original_duration <= 0:
         raise ValueError("Could not determine the original VOD duration.")
 
@@ -304,32 +358,6 @@ def download_range(url: str, output_dir: Path, start_seconds: float, end_seconds
         raise ValueError(
             f"Requested range ends at {selected_range.end_seconds:.3f}s, "
             f"but the VOD duration is {original_duration:.3f}s."
-        )
-
-    # Only use combined H.264 HLS formats. This avoids DASH seeking and
-    # avoids a second audio stream download or unnecessary codec conversion.
-    eligible = []
-    for fmt in probe_info.get("formats") or []:
-        protocol = str(fmt.get("protocol") or "").lower()
-        vcodec = str(fmt.get("vcodec") or "").lower()
-        acodec = str(fmt.get("acodec") or "").lower()
-        height = fmt.get("height")
-
-        if not protocol.startswith("m3u8"):
-            continue
-        if not vcodec.startswith("avc1"):
-            continue
-        if acodec in ("", "none"):
-            continue
-        if not fmt.get("format_id") or not height or int(height) > 1080:
-            continue
-
-        eligible.append(fmt)
-
-    if not eligible:
-        raise ValueError(
-            "This VOD has no combined H.264 HLS format at or below 1080p. "
-            "Range extraction was refused rather than downloading the full VOD."
         )
 
     def quality(fmt):
@@ -352,8 +380,6 @@ def download_range(url: str, output_dir: Path, start_seconds: float, end_seconds
         f"{chosen.get('height')}p | format {format_id}"
     )
 
-    # download_ranges is yt-dlp's Python API for time-range extraction.
-    # force_keyframes_at_cuts=False preserves stream-copy behavior.
     opts = {
         "format": format_id,
         "extractor_args": youtube_extractor_args,
@@ -371,17 +397,21 @@ def download_range(url: str, output_dir: Path, start_seconds: float, end_seconds
         **progress_opts(video_id),
     }
 
-    try:
+    # Use the same authentication state that provided the selected format.
+    if authenticated:
+        with _friendly_errors():
+            with _signed_in(opts) as signed_options:
+                with yt_dlp.YoutubeDL(signed_options) as ydl:
+                    ydl.extract_info(url, download=True)
+    else:
         with _friendly_errors():
             extract_info(url, opts, download=True)
-    except yt_dlp.utils.DownloadError:
-        raise
 
-    # Do not accept partial-download files as completed output.
     matches = [
         path for path in output_dir.glob(f"{range_key}.*")
         if path.is_file() and not path.name.endswith((".part", ".ytdl"))
     ]
+
     if not matches:
         raise FileNotFoundError(
             f"yt-dlp completed without producing a range file for {range_key}"
@@ -389,8 +419,6 @@ def download_range(url: str, output_dir: Path, start_seconds: float, end_seconds
 
     path = matches[0]
 
-    # Verify the result and record its actual duration, not the requested
-    # duration (HLS segment boundaries can make them differ slightly).
     result = subprocess.run(
         [
             ffprobe(),
@@ -403,8 +431,11 @@ def download_range(url: str, output_dir: Path, start_seconds: float, end_seconds
         text=True,
         timeout=30,
     )
+
     if result.returncode != 0:
-        raise ValueError(f"Could not verify the downloaded range: {result.stderr[:300]}")
+        raise ValueError(
+            f"Could not verify the downloaded range: {result.stderr[:300]}"
+        )
 
     try:
         actual_duration = float(result.stdout.strip())
