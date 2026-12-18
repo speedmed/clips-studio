@@ -270,6 +270,21 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False, star
     except ValueError as e:
         raise ValueError(f"Invalid video range: {e}") from e
 
+    # Normalize optional enhancements before any video download or processing.
+    from core.enhancements import normalize_enhancement_settings
+
+    enhancement_settings = normalize_enhancement_settings(config)
+
+    # Work with a per-job configuration copy.
+    # Existing video-generation settings remain unchanged.
+    config = {
+        **config,
+        "clips": {
+            **config.get("clips", {}),
+            "enhancements": enhancement_settings,
+        },
+    }
+
     vertical_requested = _vertical_live_requested(config)
 
     if selected_range is not None:

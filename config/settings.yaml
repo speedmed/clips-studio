@@ -58,6 +58,38 @@ transcription:
   model: ""
 
 clips:
+  enhancements:
+    commentary:
+      enabled: false
+      presentation: hook_then_replay
+      style: explainer
+
+      min_clip_duration_seconds: 12
+      min_hook_seconds: 3
+      max_hook_seconds: 7
+
+      captions:
+        enabled: true
+        color: "#FFB86B"
+        font_size: 72
+        position: top
+
+      audio:
+        original_during_hook: duck
+        duck_db: -14
+
+      transition:
+        enabled: true
+        type: fade_through_black
+        duration_ms: 350
+
+    visual_analysis:
+      enabled: false
+      max_frames: 12
+
+    annotations:
+      enabled: false
+
   min_score: 55         # discard candidates scored below this (0-100).
                         # Higher = fewer, better clips. Kept generous on
                         # purpose: creators pick what to post — a ~2h stream
@@ -72,6 +104,7 @@ clips:
                         # Off by default; Settings > Branding turns it on.
                         # Stream-copied, so the clip is never re-encoded.
                         # Absent counts as false.
+
 
 scoring:
   # Multimodal fusion weights (must sum to 1.0). Raise audio/visual for
