@@ -21,30 +21,78 @@ _working_format: dict[tuple[str, str], int] = {}
 _SCHEMA_KEYS = {"type", "description", "properties", "items", "required", "enum", "format", "nullable"}
 
 
-def generate(spec: ProviderSpec, key: str, model: str, prompt: str, *,
-             json_mode: bool = False, schema: dict | None = None) -> str:
+
+def generate(
+    spec: ProviderSpec,
+    key: str,
+    model: str,
+    prompt: str,
+    *,
+    json_mode: bool = False,
+    schema: dict | None = None,
+    timeout: float = 120,
+    attempts: int = 3,
+    max_wait: float = 60,
+) -> str:
     configs: list[dict | None] = []
+
     if schema:
-        configs.append({"responseMimeType": "application/json", "responseJsonSchema": schema})
+        configs.append({
+            "responseMimeType": "application/json",
+            "responseJsonSchema": schema,
+        })
+
     if json_mode or schema:
         configs.append({"responseMimeType": "application/json"})
+
     configs.append(None)
+
     start = min(_working_format.get((spec.id, model), 0), len(configs) - 1)
     last: LLMError | None = None
+
     for index in range(start, len(configs)):
-        body: dict = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+        body: dict = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": prompt}],
+                }
+            ]
+        }
+
         if configs[index]:
             body["generationConfig"] = configs[index]
+
         try:
-            data = send(spec, key, "POST", f"/models/{model}:generateContent", json_body=body)
-        except LLMError as e:
-            if configs[index] is None or e.kind not in ("rejected", "model_unavailable"):
+            result = send(
+                spec,
+                key,
+                "POST",
+                f"/models/{model}:generateContent",
+                json_body=body,
+                timeout=timeout,
+                attempts=attempts,
+                max_wait=max_wait,
+            )
+
+        except LLMError as exc:
+            if (
+                configs[index] is None
+                or exc.kind not in ("rejected", "model_unavailable")
+            ):
                 raise
-            last = e
+
+            last = exc
             continue
+
         _working_format[(spec.id, model)] = index
-        return _text(spec, data, required=True)
-    raise last or LLMError("rejected", f"{spec.label} refused every way of asking for this answer.")
+        return _text(spec, result, required=True)
+
+    raise last or LLMError(
+        "rejected",
+        f"{spec.label} refused every way of asking for this answer.",
+    )
+
 
 
 def chat(spec: ProviderSpec, key: str, model: str, messages: list[dict], tools: list[dict]) -> ChatTurn:

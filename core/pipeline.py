@@ -698,6 +698,96 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False, star
         print(f"      [{c.score:3d}] {c.start:7.1f}s - {c.end:7.1f}s  {c.hook}")
         print(f"            ({breakdown})")
 
+    # F02: generate and cache original commentary scripts before rendering.
+    # This stage only creates text artifacts; it does not modify rendered clips.
+    enhancement_settings = config["clips"]["enhancements"]
+    commentary_settings = enhancement_settings["commentary"]
+
+    if commentary_settings["enabled"]:
+        from core.enhancements import commentary_is_eligible
+        from analysis.commentary import (
+            CommentaryInputError,
+            CommentaryGenerationError,
+            generate_commentary_script,
+        )
+
+        commentary_dir = (
+            data_dir
+            / "commentary"
+            / _safe_name(video.video_id, "video")
+            / (video.range_key or "full")
+        )
+        commentary_dir.mkdir(parents=True, exist_ok=True)
+
+        generated_scripts = 0
+        skipped_short = 0
+        skipped_no_transcript = 0
+
+        print(
+            f"      Generating commentary scripts for "
+            f"{len(candidates)} selected clip(s)..."
+        )
+
+        for candidate in candidates:
+            if not commentary_is_eligible(
+                enhancement_settings,
+                candidate.duration,
+            ):
+                skipped_short += 1
+                continue
+
+            start_ms = int(round(candidate.start * 1000))
+            end_ms = int(round(candidate.end * 1000))
+
+            script_path = commentary_dir / f"{start_ms}_{end_ms}.json"
+
+            try:
+                script = generate_commentary_script(
+                    candidate=candidate,
+                    segments=segments,
+                    video_title=video.title,
+                    llm=llm,
+                    settings=commentary_settings,
+                    language=content_lang or "en",
+                    cache_path=script_path,
+                )
+            except CommentaryInputError as exc:
+                skipped_no_transcript += 1
+                print(
+                    f"      Commentary skipped for "
+                    f"{candidate.start:.1f}s–{candidate.end:.1f}s: {exc}"
+                )
+                continue
+
+            except CommentaryGenerationError as exc:
+                print(
+                    f"      Commentary generation stopped: "
+                    f"{exc.kind or 'generation_error'}"
+                )
+                print(
+                    "      No further commentary requests will be made "
+                    "for this job."
+                )
+                print(
+                    "      Continuing with ordinary clip rendering."
+                )
+                break
+
+            generated_scripts += 1
+
+            print(
+                f"      Commentary [{candidate.score}]: "
+                f"{script.word_count} { 'units' if script.language.startswith(('zh', 'ja', 'ko')) else 'words' }, "
+                f"approximately {script.estimated_duration_seconds:.1f}s "
+                f"-> {script_path}"
+            )
+
+        print(
+            f"      Commentary scripts ready: {generated_scripts}; "
+            f"short clips skipped: {skipped_short}; "
+            f"no transcript skipped: {skipped_no_transcript}"
+        )
+
     print("[4/4] Rendering clips...")
     rendered = []
     # This run's clips, the re-rendered ones too (a re-run registers nothing

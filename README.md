@@ -4,6 +4,7 @@
 
 </div>
 
+# source /workspaces/.venvs/clips-test-env/bin/activate
 # Clips Kitty: the free, open-source Opus Clip alternative for chatting, gaming and sports, on your own PC
 
 <a href="https://apps.microsoft.com/detail/9NB6XT7DSQZZ">

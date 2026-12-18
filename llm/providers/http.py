@@ -41,6 +41,7 @@ def auth_headers(spec: ProviderSpec, key: str) -> dict:
     return {"Authorization": f"Bearer {key}"}
 
 
+
 def send(
     spec: ProviderSpec,
     key: str,
@@ -52,40 +53,87 @@ def send(
     files: dict | None = None,
     data: dict | None = None,
     timeout: float = TIMEOUT,
+    attempts: int = ATTEMPTS,
+    max_wait: float = MAX_WAIT,
 ) -> dict:
-    """Make one request (with bounded retries) and return the JSON body."""
+    """Make one request with configurable, bounded retries."""
+
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
+        raise ValueError("attempts must be a positive integer")
+
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
+        raise ValueError("timeout must be positive")
+
+    if (
+        not isinstance(max_wait, (int, float))
+        or isinstance(max_wait, bool)
+        or max_wait < 0
+    ):
+        raise ValueError("max_wait cannot be negative")
+
     url = spec.base_url.rstrip("/") + path
     headers = {**auth_headers(spec, key), **spec.extra_headers()}
     error: LLMError | None = None
-    for attempt in range(1, ATTEMPTS + 1):
+
+    for attempt in range(1, attempts + 1):
         wait = 2.0 * attempt
+
         try:
             response = transport(
-                method, url, headers=headers, json=json_body, params=params,
-                files=files, data=data, timeout=timeout,
+                method,
+                url,
+                headers=headers,
+                json=json_body,
+                params=params,
+                files=files,
+                data=data,
+                timeout=timeout,
             )
+
         except requests.Timeout:
-            error = LLMError("provider_down", f"{spec.label} took too long to answer. Try again in a few minutes.")
+            error = LLMError(
+                "provider_down",
+                f"{spec.label} took too long to answer. Try again in a few minutes.",
+            )
+
         except requests.RequestException:
-            # The exception text is not used: it names the URL, and keeping
-            # every provider message ours is simpler than auditing theirs.
-            error = LLMError("network", f"Couldn't reach {spec.label}. Check your internet connection.")
+            error = LLMError(
+                "network",
+                f"Couldn't reach {spec.label}. Check your internet connection.",
+            )
+
         else:
             body = _body(response)
             status = response.status_code
+
             if status < 300 and not _error_in(body):
                 return body if isinstance(body, dict) else {"data": body}
+
             if status < 300:
-                # OpenRouter can answer 200 with only an error object once a
-                # request is under way. That is a failure, not an empty reply.
                 status = _int(_error_in(body).get("code")) or 502
+
             error = error_from(spec, status, body)
-            wait = _retry_after(response) or wait
+            retry_after = _retry_after(response)
+
             if status not in RETRYABLE or error.kind == "no_credits":
                 raise error
-        if attempt < ATTEMPTS:
-            sleep(min(wait, MAX_WAIT))
-    raise error or LLMError("network", f"Couldn't reach {spec.label}. Check your internet connection.")
+
+            # Never retry a rate-limited request earlier than the provider
+            # explicitly requested.
+            if status == 429 and retry_after > max_wait:
+                raise error
+
+            if retry_after > 0:
+                wait = retry_after
+
+        if attempt < attempts:
+            sleep(min(wait, max_wait))
+
+    raise error or LLMError(
+        "network",
+        f"Couldn't reach {spec.label}. Check your internet connection.",
+    )
+
 
 
 def error_from(spec: ProviderSpec, status: int, body) -> LLMError:

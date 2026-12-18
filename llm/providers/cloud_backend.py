@@ -33,6 +33,42 @@ class CloudBackend(LLMBackend):
         except LLMError as e:
             raise self._said_plainly(e) from e
 
+    def generate_with_options(
+        self,
+        prompt: str,
+        *,
+        json_mode: bool = False,
+        schema: dict | None = None,
+        request_options: dict | None = None,
+    ) -> str:
+        """Generate with optional request limits for supported providers."""
+
+        # Other cloud providers retain their existing behavior.
+        if not request_options or self.spec.id != "gemini":
+            return self.generate(
+                prompt,
+                json_mode=json_mode,
+                schema=schema,
+            )
+
+        spec, key = self._keyed()
+
+        try:
+            return self._adapter.generate(
+                spec,
+                key,
+                self.model,
+                prompt,
+                json_mode=json_mode,
+                schema=schema,
+                timeout=request_options.get("timeout", 45),
+                attempts=request_options.get("attempts", 2),
+                max_wait=request_options.get("max_wait", 15),
+            )
+
+        except LLMError as exc:
+            raise self._said_plainly(exc) from exc
+
     def chat(self, messages: list[dict], tools: list[dict]) -> ChatTurn:
         spec, key = self._keyed()
         try:

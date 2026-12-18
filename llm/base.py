@@ -57,6 +57,28 @@ class LLMBackend(ABC):
         """One JSON completion over `prompt` and JPEG `images`, in order."""
         raise NotImplementedError(f"{self.name} can't look at images")
 
+    def generate_with_options(
+        self,
+        prompt: str,
+        *,
+        json_mode: bool = False,
+        schema: dict | None = None,
+        request_options: dict | None = None,
+    ) -> str:
+        """Generate using optional provider-specific request controls.
+
+        Local providers retain their normal generation behavior.
+        Cloud providers may override this method to apply request controls.
+        """
+        if self.supports_schema:
+            return self.generate(
+                prompt,
+                json_mode=json_mode,
+                schema=schema,
+            )
+
+        return self.generate(prompt, json_mode=json_mode)
+
     def chat(self, messages: list[dict], tools: list[dict]) -> ChatTurn:
         """One turn of a conversation that can call tools.
 
@@ -68,14 +90,30 @@ class LLMBackend(ABC):
         raise NotImplementedError(f"{self.name} does not run tool conversations")
 
 
-def generate_json(llm: LLMBackend, prompt: str, schema: dict) -> str:
-    """Ask for JSON, holding the answer to `schema` where the backend can.
+def generate_json(
+    llm: LLMBackend,
+    prompt: str,
+    schema: dict,
+    *,
+    request_options: dict | None = None,
+) -> str:
+    """Generate JSON with optional provider-specific request controls."""
 
-    The schema is only a guarantee on top of the prompt, which already asks
-    for the same shape, and the caller still parses defensively. A backend
-    that does not take one (Ollama, and every test fake) gets the call it has
-    always had, so local output does not change.
-    """
+    controlled_generate = getattr(llm, "generate_with_options", None)
+
+    if callable(controlled_generate):
+        return controlled_generate(
+            prompt,
+            json_mode=True,
+            schema=schema,
+            request_options=request_options,
+        )
+
     if getattr(llm, "supports_schema", False):
-        return llm.generate(prompt, json_mode=True, schema=schema)
+        return llm.generate(
+            prompt,
+            json_mode=True,
+            schema=schema,
+        )
+
     return llm.generate(prompt, json_mode=True)
