@@ -11,6 +11,7 @@ No test here touches the network: llm/providers/http.transport is faked.
 from pathlib import Path
 
 import pytest
+import json
 
 from llm.base import LLMBackend, generate_json
 from llm.providers import http, keys, openrouter
@@ -418,3 +419,235 @@ def test_a_bug_report_names_the_cloud_model_and_nothing_else(monkeypatch):
     monkeypatch.setattr(feedback.requests, "get", no_ollama)
     info = feedback._model_info({"llm": {"backend": "openrouter/meta/muse-spark-1.3"}})
     assert info == {"model": "meta/muse-spark-1.3", "backend": "openrouter", "local": False}
+
+
+# ---- Gemini commentary reliability -------------------------------------------
+
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_KEY = "test-gemini-api-key"
+
+COMMENTARY_REQUEST_OPTIONS = {
+    "timeout": 45,
+    "attempts": 2,
+    "max_wait": 15,
+}
+
+COMMENTARY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "narration": {"type": "string"},
+    },
+    "required": ["narration"],
+}
+
+
+def gemini_reply(text='{"narration":"An unexpected moment unfolds."}'):
+    return Response(
+        200,
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [{"text": text}],
+                    },
+                }
+            ]
+        },
+    )
+
+
+def gemini_backend(tmp_path):
+    keys.save_key(tmp_path, "gemini", GEMINI_KEY)
+    return CloudBackend(
+        PROVIDERS["gemini"],
+        GEMINI_MODEL,
+        tmp_path,
+    )
+
+
+def reset_gemini_format():
+    from llm.providers.adapters import gemini_generate
+
+    gemini_generate._working_format.pop(
+        ("gemini", GEMINI_MODEL),
+        None,
+    )
+
+
+def test_gemini_commentary_request_uses_specific_timeout_and_limits(
+    fake, tmp_path
+):
+    from llm.base import generate_json
+
+    reset_gemini_format()
+    backend = gemini_backend(tmp_path)
+
+    transport = fake({
+        f"/models/{GEMINI_MODEL}:generateContent": gemini_reply(),
+    })
+
+    result = generate_json(
+        backend,
+        "Write a short commentary.",
+        COMMENTARY_SCHEMA,
+        request_options=COMMENTARY_REQUEST_OPTIONS,
+    )
+
+    assert json.loads(result)["narration"]
+    assert len(transport.calls) == 1
+
+    call = transport.calls[0]
+
+    assert call["timeout"] == 45
+    assert call["json"]["generationConfig"]["responseJsonSchema"] == COMMENTARY_SCHEMA
+
+
+def test_gemini_commentary_retries_once_after_timeout(
+    monkeypatch, tmp_path
+):
+    import requests
+
+    from llm.base import generate_json
+
+    reset_gemini_format()
+    backend = gemini_backend(tmp_path)
+
+    calls = []
+    waits = []
+
+    def transport(method, url, **kwargs):
+        calls.append(kwargs)
+
+        if len(calls) == 1:
+            raise requests.Timeout("simulated timeout")
+
+        return gemini_reply()
+
+    monkeypatch.setattr(http, "transport", transport)
+    monkeypatch.setattr(http, "sleep", waits.append)
+
+    result = generate_json(
+        backend,
+        "Write a short commentary.",
+        COMMENTARY_SCHEMA,
+        request_options=COMMENTARY_REQUEST_OPTIONS,
+    )
+
+    assert json.loads(result)["narration"]
+    assert len(calls) == 2
+    assert all(call["timeout"] == 45 for call in calls)
+    assert waits == [2.0]
+
+
+def test_gemini_commentary_stops_after_maximum_timeout_attempts(
+    monkeypatch, tmp_path
+):
+    import requests
+
+    from llm.base import generate_json
+
+    reset_gemini_format()
+    backend = gemini_backend(tmp_path)
+
+    calls = []
+    waits = []
+
+    def transport(method, url, **kwargs):
+        calls.append(kwargs)
+        raise requests.Timeout("simulated timeout")
+
+    monkeypatch.setattr(http, "transport", transport)
+    monkeypatch.setattr(http, "sleep", waits.append)
+
+    with pytest.raises(LLMError) as err:
+        generate_json(
+            backend,
+            "Write a short commentary.",
+            COMMENTARY_SCHEMA,
+            request_options=COMMENTARY_REQUEST_OPTIONS,
+        )
+
+    assert err.value.kind == "provider_down"
+    assert len(calls) == 2
+    assert waits == [2.0]
+
+
+def test_gemini_commentary_rejects_excessive_retry_after(
+    fake, tmp_path
+):
+    from llm.base import generate_json
+
+    reset_gemini_format()
+    backend = gemini_backend(tmp_path)
+
+    transport = fake({
+        f"/models/{GEMINI_MODEL}:generateContent": Response(
+            429,
+            {"error": {"message": "Rate limit exceeded"}},
+            {"Retry-After": "60"},
+        ),
+    })
+
+    with pytest.raises(LLMError) as err:
+        generate_json(
+            backend,
+            "Write a short commentary.",
+            COMMENTARY_SCHEMA,
+            request_options=COMMENTARY_REQUEST_OPTIONS,
+        )
+
+    assert err.value.kind == "rate_limited"
+    assert len(transport.calls) == 1
+    assert fake.waits == []
+
+
+def test_gemini_commentary_retries_within_retry_after_limit(
+    fake, tmp_path
+):
+    from llm.base import generate_json
+
+    reset_gemini_format()
+    backend = gemini_backend(tmp_path)
+
+    transport = fake({
+        f"/models/{GEMINI_MODEL}:generateContent": [
+            Response(
+                429,
+                {"error": {"message": "Rate limit exceeded"}},
+                {"Retry-After": "5"},
+            ),
+            gemini_reply(),
+        ],
+    })
+
+    result = generate_json(
+        backend,
+        "Write a short commentary.",
+        COMMENTARY_SCHEMA,
+        request_options=COMMENTARY_REQUEST_OPTIONS,
+    )
+
+    assert json.loads(result)["narration"]
+    assert len(transport.calls) == 2
+    assert fake.waits == [5.0]
+
+
+def test_gemini_commentary_does_not_change_local_generation():
+    calls = []
+
+    class Local(LLMBackend):
+        name = "ollama/test"
+
+        def generate(self, prompt, *, json_mode=False):
+            calls.append((prompt, json_mode))
+            return '{"narration":"Local commentary."}'
+
+    result = generate_json(
+        Local(),
+        "Write a short commentary.",
+        COMMENTARY_SCHEMA,
+        request_options=COMMENTARY_REQUEST_OPTIONS,
+    )
+
+    assert json.loads(result)["narration"] == "Local commentary."
+    assert calls == [("Write a short commentary.", True)]
