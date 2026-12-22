@@ -598,7 +598,11 @@ def pipeline_run(monkeypatch, tmp_path, db):
     monkeypatch.setattr("video.encoding.source_codec", lambda _p: "h264")
     monkeypatch.setattr("analysis.audio_features.extract_audio_features", lambda _p: {})
     monkeypatch.setattr("analysis.visual_features.extract_visual_features", lambda _p: {})
-    monkeypatch.setattr("analysis.hype.audience_signals", lambda *_a, **_k: (None, None))
+    import types
+
+    hype_module = types.ModuleType("analysis.hype")
+    hype_module.audience_signals = lambda *_a, **_k: (None, None)
+    monkeypatch.setitem(sys.modules, "analysis.hype", hype_module)
     monkeypatch.setattr(pipeline, "_with_usable_model", lambda cfg: cfg)
     monkeypatch.setattr(pipeline, "create_backend", lambda cfg: object())
     calls: dict = {}
@@ -631,7 +635,7 @@ def pipeline_run(monkeypatch, tmp_path, db):
     monkeypatch.setattr("plugins.runner.find_clips", plugin_find_clips)
     monkeypatch.setattr(pipeline, "generate_metadata_batch", generate_metadata_batch)
 
-    def run(found_moments=None, **clips):
+    def run(found_moments=None, *, force=True, **clips):
         config = load_config(BUNDLED_CONFIG)
         config["paths"]["data_dir"] = str(tmp_path / "data")
         config["clips"].update({"captions": False, **clips})
@@ -639,7 +643,7 @@ def pipeline_run(monkeypatch, tmp_path, db):
         calls.update(config=config, order=[])
         found[:] = found_moments or []
         try:
-            out = pipeline.process_video("local:stream", config, db, force=True)
+            out = pipeline.process_video("local:stream", config, db, force=force)
         except _Stop:
             out = None
         return out, dict(calls)
@@ -917,3 +921,321 @@ def test_a_forced_rerun_without_the_rater_puts_back_the_unrated_score(db, tmp_pa
     row = _register(db, tmp_path, kept[0], "second")
     assert (row["score"], row["title"]) == (70, "first")
     assert "plugin_ratings" not in json.loads(row["scores"])
+
+# ---- F03: commentary/TTS pipeline tests -----------------------------------------
+
+
+def _f03_tts_settings(enabled=True):
+    return {
+        "commentary": {
+            "enabled": True,
+            "tts": {
+                "enabled": enabled,
+                "voice_id": None,
+            },
+        }
+    }
+
+
+def _f03_fake_script():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        narration="This is the required commentary narration.",
+        language="en",
+        word_count=7,
+        estimated_duration_seconds=2.0,
+    )
+
+
+def test_f03_tts_audio_failure_marks_video_failed_before_metadata(
+    pipeline_run, monkeypatch, db
+):
+    from analysis.commentary_audio import CommentaryAudioError
+    from core.models import ClipCandidate
+
+    monkeypatch.setattr(
+        "analysis.commentary.generate_commentary_script",
+        lambda **kwargs: _f03_fake_script(),
+    )
+
+    def fail_audio(**kwargs):
+        raise CommentaryAudioError("Simulated Piper synthesis failure.")
+
+    monkeypatch.setattr(
+        "analysis.commentary_audio.generate_commentary_audio",
+        fail_audio,
+    )
+
+    candidate = ClipCandidate(
+        start=10.0,
+        end=30.0,
+        score=90,
+        hook="Test moment",
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Required commentary/TTS preflight failed",
+    ):
+        pipeline_run(
+            [candidate],
+            enhancements=_f03_tts_settings(),
+        )
+
+    row = db.conn.execute(
+        "SELECT status FROM videos WHERE video_id = ?",
+        ("vid001",),
+    ).fetchone()
+
+    assert row is not None
+    assert row["status"] == "failed"
+
+    # Metadata generation is the next stage after preflight.
+    assert "titles" not in pipeline_run.calls
+
+
+@pytest.mark.parametrize("failure_kind", ["input", "generation"])
+def test_f03_tts_script_failures_are_fatal(
+    pipeline_run, monkeypatch, db, failure_kind
+):
+    from analysis.commentary import (
+        CommentaryGenerationError,
+        CommentaryInputError,
+    )
+    from core.models import ClipCandidate
+
+    def fail_script(**kwargs):
+        if failure_kind == "input":
+            raise CommentaryInputError("No transcript for this candidate.")
+
+        raise CommentaryGenerationError(
+            "Simulated commentary provider failure."
+        )
+
+    monkeypatch.setattr(
+        "analysis.commentary.generate_commentary_script",
+        fail_script,
+    )
+
+    candidate = ClipCandidate(
+        start=10.0,
+        end=30.0,
+        score=90,
+        hook="Test moment",
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Required commentary/TTS preflight failed",
+    ):
+        pipeline_run(
+            [candidate],
+            enhancements=_f03_tts_settings(),
+        )
+
+    row = db.conn.execute(
+        "SELECT status FROM videos WHERE video_id = ?",
+        ("vid001",),
+    ).fetchone()
+
+    assert row is not None
+    assert row["status"] == "failed"
+    assert "titles" not in pipeline_run.calls
+
+
+def test_f03_all_eligible_wavs_are_ready_before_metadata(
+    pipeline_run, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from core.models import ClipCandidate
+
+    events = []
+
+    def fake_script(**kwargs):
+        candidate = kwargs["candidate"]
+        events.append(("script", candidate.start))
+        return _f03_fake_script()
+
+    def fake_audio(**kwargs):
+        audio_path = kwargs["audio_path"]
+        events.append(("audio", audio_path))
+        return SimpleNamespace(
+            path=audio_path,
+            duration_seconds=1.5,
+            voice_id="en_US-lessac-medium",
+            cached=False,
+        )
+
+    monkeypatch.setattr(
+        "analysis.commentary.generate_commentary_script",
+        fake_script,
+    )
+
+    monkeypatch.setattr(
+        "analysis.commentary_audio.generate_commentary_audio",
+        fake_audio,
+    )
+
+    candidates = [
+        ClipCandidate(10.0, 30.0, 90, hook="First moment"),
+        ClipCandidate(40.0, 60.0, 85, hook="Second moment"),
+    ]
+
+    _out, calls = pipeline_run(
+        candidates,
+        enhancements=_f03_tts_settings(),
+    )
+
+    assert [event[0] for event in events] == [
+        "script",
+        "audio",
+        "script",
+        "audio",
+    ]
+
+    # Both candidates completed their TTS preflight before metadata began.
+    assert calls["order"] == ["find_clips", "titles"]
+    assert len(calls["titles"]) == 2
+
+
+def test_f03_tts_disabled_preserves_f02_generation_failure_behavior(
+    pipeline_run, monkeypatch, db
+):
+    from analysis.commentary import CommentaryGenerationError
+    from core.models import ClipCandidate
+
+    def fail_script(**kwargs):
+        raise CommentaryGenerationError(
+            "Simulated commentary provider failure."
+        )
+
+    monkeypatch.setattr(
+        "analysis.commentary.generate_commentary_script",
+        fail_script,
+    )
+
+    candidate = ClipCandidate(
+        start=10.0,
+        end=30.0,
+        score=90,
+        hook="Test moment",
+    )
+
+    _out, calls = pipeline_run(
+        [candidate],
+        enhancements=_f03_tts_settings(enabled=False),
+    )
+
+    # F02 stops further commentary requests but continues to metadata.
+    assert "titles" in calls
+
+    row = db.conn.execute(
+        "SELECT status FROM videos WHERE video_id = ?",
+        ("vid001",),
+    ).fetchone()
+
+    assert row is not None
+    assert row["status"] == "analyzed"
+
+
+def test_f03_retry_restores_analysis_and_reuses_commentary_caches(
+    pipeline_run, monkeypatch
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from analysis.commentary_audio import CommentaryAudioError
+    from core.models import ClipCandidate
+
+    candidates = [
+        ClipCandidate(10.0, 30.0, 90, hook="First moment"),
+        ClipCandidate(40.0, 60.0, 85, hook="Second moment"),
+    ]
+
+    script_cache_hits = []
+    audio_cache_hits = []
+    failed_second = {"once": False}
+
+    def fake_script(**kwargs):
+        path = Path(kwargs["cache_path"])
+        cache_hit = path.is_file()
+        script_cache_hits.append(cache_hit)
+
+        if not cache_hit:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                '{"mock": "cached commentary script"}',
+                encoding="utf-8",
+            )
+
+        return _f03_fake_script()
+
+    def fake_audio(**kwargs):
+        path = Path(kwargs["audio_path"])
+        cache_hit = path.is_file()
+        audio_cache_hits.append(cache_hit)
+
+        if not cache_hit:
+            # Simulate one successful WAV followed by a failure on the
+            # second candidate during the first processing attempt.
+            if path.stem.startswith("40000_") and not failed_second["once"]:
+                failed_second["once"] = True
+                raise CommentaryAudioError(
+                    "Simulated failure for the second commentary WAV."
+                )
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"mock validated WAV")
+
+        return SimpleNamespace(
+            path=path,
+            duration_seconds=1.5,
+            voice_id="en_US-lessac-medium",
+            cached=cache_hit,
+        )
+
+    monkeypatch.setattr(
+        "analysis.commentary.generate_commentary_script",
+        fake_script,
+    )
+
+    monkeypatch.setattr(
+        "analysis.commentary_audio.generate_commentary_audio",
+        fake_audio,
+    )
+
+    # First attempt: analysis completes and saves its checkpoint.
+    # The second WAV fails, so the processing job must fail.
+    with pytest.raises(
+        RuntimeError,
+        match="Required commentary/TTS preflight failed",
+    ):
+        pipeline_run(
+            candidates,
+            enhancements=_f03_tts_settings(),
+        )
+
+    first_calls = pipeline_run.calls.copy()
+    assert "find_clips" in first_calls
+
+    checkpoint_files = list(
+        (Path(pipeline_run.calls["config"]["paths"]["data_dir"])
+         / "analysis_checkpoints").rglob("*.json")
+    )
+    assert checkpoint_files, "The completed analysis checkpoint was not saved."
+
+    # Second attempt: force=False allows the valid checkpoint to be restored.
+    # The first script and WAV should be reused from their caches.
+    _out, second_calls = pipeline_run(
+        candidates,
+        force=False,
+        enhancements=_f03_tts_settings(),
+    )
+
+    assert "find_clips" not in second_calls
+    assert "titles" in second_calls
+
+    assert script_cache_hits == [False, False, True, True]
+    assert audio_cache_hits == [False, False, True, False]

@@ -360,6 +360,37 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False, star
             print(f"      Sports: {width}×{height} is already vertical, keeping its composition")
             config = {**config, "clips": {**config["clips"], "vertical_live": True}}
 
+    # F03: checkpoint only the standard analysis path when required TTS
+    # is enabled. Specialized analysis paths retain their existing behavior.
+    tts_enabled = enhancement_settings["commentary"]["tts"]["enabled"]
+
+    checkpoint_eligible = (
+        tts_enabled
+        and not whole
+        and not modes.is_gaming(config)
+        and not modes.gaming_scoring(config)
+        and not modes.sport(config)
+        and not config["clips"].get("pipeline")
+        and not config["clips"].get("understand")
+        and not config["clips"].get("rate")
+        and not config["clips"].get("edit")
+    )
+
+    checkpoint_path = (
+        data_dir
+        / "analysis_checkpoints"
+        / _safe_name(video.video_id, "video")
+        / f"{_safe_name(video.range_key or 'full', 'full')}.json"
+    )
+
+    # If a checkpoint exists, delay background prepasses until its
+    # fingerprint is checked after transcription.
+    defer_prepasses = (
+        checkpoint_eligible
+        and not force
+        and checkpoint_path.is_file()
+    )
+
     cancel.clear(video.video_id)  # fresh start; any stale flag from a prior run gone
     # Source length is stored too: the queue's time estimate scales its history
     # by it, so a long VOD isn't predicted to cost the same as a short upload.
@@ -462,7 +493,9 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False, star
     signals_thread = threading.Thread(
         target=_extract_signals, daemon=True, name="signals-prepass"
     )
-    signals_thread.start()
+
+    if not defer_prepasses:
+        signals_thread.start()
 
     # Audience hype (chat replay speed / YouTube most-replayed) fetched in
     # the background too — pure network wait, free during transcription.
@@ -513,8 +546,14 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False, star
 
             hype_out["games"] = game_info(url)
 
-    hype_thread = threading.Thread(target=_fetch_hype, daemon=True, name="hype-prepass")
-    hype_thread.start()
+    hype_thread = threading.Thread(
+        target=_fetch_hype,
+        daemon=True,
+        name="hype-prepass",
+    )
+
+    if not defer_prepasses:
+        hype_thread.start()
 
     # A gaming stream's own sound (gunfire, a goal, a crash), listened for
     # while Whisper runs: a small model, minutes of work on a CPU for a long
@@ -578,88 +617,271 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False, star
     cancel.check(video.video_id)
     print("[3/4] Multimodal analysis (transcript + audio + visual)...")
     progress.emit(stage="analyze", video_id=video.video_id)
-    # Waited for the way Cancel can interrupt (#113): on a long video these
-    # passes can still be running, and a plain join() didn't listen.
-    cancel.wait(signals_thread, video_id=video.video_id)  # usually already done — transcription takes longer
-    cancel.wait(hype_thread, 60, video.video_id)  # network fetch; hard cap so it never stalls
-    if sounds_thread is not None:
-        cancel.wait(sounds_thread, 900, video.video_id)  # done long before Whisper, bar a stuck decode
+
+    # Create the backend before checking the checkpoint because its
+    # provider/model identity is part of the checkpoint fingerprint.
     llm = create_backend(_with_usable_model(config["llm"]))
-    gaming_profile, sport_profile, chat, sounds = None, None, None, None
-    if match is not None:
-        sport_profile, chat, sounds = match.finish(hype_out)
-    elif gaming_scoring:
-        gaming_profile, chat, sounds = _gaming_scoring_inputs(
-            config, video, db, known_games, hype_out, sounds_out.get("heard"))
-    # Understand and Rate (plugins/steps.py): plugins that look at the moments once they're
-    # found. None chosen: the same config object below, and nothing is imported.
-    steps_chosen = bool(config["clips"].get("rate") or config["clips"].get("understand"))
-    find_config = config
-    if steps_chosen:
-        from plugins import steps as plugin_steps
 
-        find_config = plugin_steps.shortlist_config(config)
-    if whole:
-        intent, rejections = None, []
-        candidates = [ClipCandidate(0.0, video.duration, 100, hook=video.title,
-                                    reason="Viewer-selected whole clip", source="viewer")]
-    elif config["clips"].get("pipeline"):
-        # A plugin pipeline (plugins/) picks the moments in its own process;
-        # titles, rendering and the library below are made as for any job.
-        from plugins import runner as plugin_runner
+    analysis_fingerprint = None
+    restored_checkpoint = None
+    restored_intent_report = None
 
-        intent, rejections = None, []
-        candidates = plugin_runner.find_clips(
-            config["clips"]["pipeline"], video=video, segments=segments, language=content_lang,
-            config=find_config, data_dir=data_dir,
-        )
-        if gaming_detector:
-            candidates, rejections = gaming_plugins.review(
-                candidates, video=video, segments=segments, llm=llm, config=find_config,
-                profile=gaming_profile, signals=signals_out.get("signals"), chat=chat, sounds=sounds,
+    if checkpoint_eligible:
+        try:
+            from analysis.analysis_checkpoint import (
+                build_analysis_fingerprint,
+                load_analysis_checkpoint,
             )
-    else:
-        intent = clip_direction(config, llm, video.duration)
-        candidates, rejections = find_clips(
-            video.path, segments, llm, find_config,
-            signals=signals_out.get("signals"),
-            creator_context=creator_ctx,
-            weight_bias=(creator_prefs or {}).get("weight_bias"),
-            audience=hype_out.get("curve"),
-            **({"measure_reaction": False} if not modes.measures_reaction(config) else {}),
-            **({"gaming": gaming_profile, "chat": chat, "sounds": sounds}
-               if gaming_profile is not None else {}),
-            **({"sport": sport_profile, "chat": chat, "sounds": sounds}
-               if sport_profile is not None else {}),
-            **({"intent": intent} if intent is not None else {}),
-        )
-        candidates = _refine_windows(sport_profile, candidates, video, segments, config)
-    step_report = []
-    if steps_chosen and candidates:
-        candidates, rejections, step_report = plugin_steps.after_finding(
-            candidates, rejections, video=video, segments=segments, language=content_lang,
-            config=config, data_dir=data_dir)
-    if config["clips"].get("edit") and candidates:
-        # Suggest edits (plugins/steps.py): plugins that suggest an edit for
-        # each clip about to be made. Their suggestions wait on the clips for
-        # the creator; the clips themselves, and how they render, are unchanged.
-        # None chosen: nothing is imported.
-        from plugins import steps as plugin_steps
 
-        step_report += plugin_steps.suggest_edits(
-            candidates, video=video, segments=segments, language=content_lang,
-            config=config, data_dir=data_dir)
-    for r in rejections:
-        db.log_rejection(
-            video.video_id,
-            r.candidate.start, r.candidate.end, r.candidate.score, r.reason,
-            kept_start=r.kept.start if r.kept else None,
-            kept_end=r.kept.end if r.kept else None,
-            subscores=r.candidate.subscores,
-        )
-    dup_count = sum(1 for r in rejections if r.reason not in ("below_min_score", "over_limit"))
+            analysis_fingerprint = build_analysis_fingerprint(
+                video_id=video.video_id,
+                range_key=video.range_key,
+                source_path=video.path,
+                source_offset=video.source_offset,
+                duration=video.duration,
+                segments=segments,
+                content_language=content_lang,
+                config=config,
+                llm=llm,
+                video_title=video.title,
+                creator_context=creator_ctx,
+                creator_preferences=creator_prefs,
+            )
+
+            if not force:
+                restored_checkpoint = load_analysis_checkpoint(
+                    checkpoint_path,
+                    expected_fingerprint=analysis_fingerprint,
+                )
+
+        except Exception as exc:
+            # Checkpoint problems must never make an otherwise valid
+            # processing job fail. Fall back to normal analysis.
+            analysis_fingerprint = None
+            restored_checkpoint = None
+            print(f"      (analysis checkpoint unavailable; running analysis normally: {exc})")
+
+    checkpoint_hit = restored_checkpoint is not None
+
+    if checkpoint_hit:
+        print("      Reusing validated standard-analysis checkpoint.")
+
+    else:
+        # If an existing checkpoint was stale or invalid, start the
+        # delayed prepasses now, before performing normal analysis.
+        if defer_prepasses:
+            signals_thread.start()
+            hype_thread.start()
+
+        # Wait for the same background work as the original pipeline.
+        cancel.wait(signals_thread, video_id=video.video_id)
+        cancel.wait(hype_thread, 60, video.video_id)
+
+        if sounds_thread is not None:
+            cancel.wait(sounds_thread, 900, video.video_id)
+
+    gaming_profile, sport_profile, chat, sounds = None, None, None, None
+    steps_chosen = bool(
+        config["clips"].get("rate") or config["clips"].get("understand")
+    )
+
+    if checkpoint_hit:
+        # Restore only JSON-safe standard-analysis results.
+        candidates = restored_checkpoint.candidates
+        rejections = restored_checkpoint.rejections
+        restored_intent_report = restored_checkpoint.intent_report
+        intent = None
+        step_report = []
+
+    else:
+        if match is not None:
+            sport_profile, chat, sounds = match.finish(hype_out)
+
+        elif gaming_scoring:
+            gaming_profile, chat, sounds = _gaming_scoring_inputs(
+                config,
+                video,
+                db,
+                known_games,
+                hype_out,
+                sounds_out.get("heard"),
+            )
+
+        # Understand and Rate plugin steps.
+        find_config = config
+
+        if steps_chosen:
+            from plugins import steps as plugin_steps
+
+            find_config = plugin_steps.shortlist_config(config)
+
+        if whole:
+            intent, rejections = None, []
+            candidates = [
+                ClipCandidate(
+                    0.0,
+                    video.duration,
+                    100,
+                    hook=video.title,
+                    reason="Viewer-selected whole clip",
+                    source="viewer",
+                )
+            ]
+
+        elif config["clips"].get("pipeline"):
+            from plugins import runner as plugin_runner
+
+            intent, rejections = None, []
+            candidates = plugin_runner.find_clips(
+                config["clips"]["pipeline"],
+                video=video,
+                segments=segments,
+                language=content_lang,
+                config=find_config,
+                data_dir=data_dir,
+            )
+
+            if gaming_detector:
+                candidates, rejections = gaming_plugins.review(
+                    candidates,
+                    video=video,
+                    segments=segments,
+                    llm=llm,
+                    config=find_config,
+                    profile=gaming_profile,
+                    signals=signals_out.get("signals"),
+                    chat=chat,
+                    sounds=sounds,
+                )
+
+        else:
+            intent = clip_direction(config, llm, video.duration)
+
+            candidates, rejections = find_clips(
+                video.path,
+                segments,
+                llm,
+                find_config,
+                signals=signals_out.get("signals"),
+                creator_context=creator_ctx,
+                weight_bias=(creator_prefs or {}).get("weight_bias"),
+                audience=hype_out.get("curve"),
+                **(
+                    {"measure_reaction": False}
+                    if not modes.measures_reaction(config)
+                    else {}
+                ),
+                **(
+                    {
+                        "gaming": gaming_profile,
+                        "chat": chat,
+                        "sounds": sounds,
+                    }
+                    if gaming_profile is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "sport": sport_profile,
+                        "chat": chat,
+                        "sounds": sounds,
+                    }
+                    if sport_profile is not None
+                    else {}
+                ),
+                **({"intent": intent} if intent is not None else {}),
+            )
+
+            candidates = _refine_windows(
+                sport_profile,
+                candidates,
+                video,
+                segments,
+                config,
+            )
+
+        step_report = []
+
+        if steps_chosen and candidates:
+            candidates, rejections, step_report = plugin_steps.after_finding(
+                candidates,
+                rejections,
+                video=video,
+                segments=segments,
+                language=content_lang,
+                config=config,
+                data_dir=data_dir,
+            )
+
+        if config["clips"].get("edit") and candidates:
+            from plugins import steps as plugin_steps
+
+            step_report += plugin_steps.suggest_edits(
+                candidates,
+                video=video,
+                segments=segments,
+                language=content_lang,
+                config=config,
+                data_dir=data_dir,
+            )
+    if not checkpoint_hit:
+        for r in rejections:
+            db.log_rejection(
+                video.video_id,
+                r.candidate.start,
+                r.candidate.end,
+                r.candidate.score,
+                r.reason,
+                kept_start=r.kept.start if r.kept else None,
+                kept_end=r.kept.end if r.kept else None,
+                subscores=r.candidate.subscores,
+            )
+
+    dup_count = sum(
+        1
+        for r in rejections
+        if r.reason not in ("below_min_score", "over_limit")
+    )
+
     if dup_count:
-        print(f"      Rejected {dup_count} duplicate/overlapping candidate(s) (logged)")
+        if checkpoint_hit:
+            print(
+                f"      Restored {dup_count} duplicate/overlapping rejection(s); "
+                "existing audit records retained."
+            )
+        else:
+            print(
+                f"      Rejected {dup_count} duplicate/overlapping candidate(s) (logged)"
+            )
+
+    # Save only after rejection logging has completed. This means a
+    # valid checkpoint represents a completed analysis/audit stage.
+    if (
+        checkpoint_eligible
+        and analysis_fingerprint is not None
+        and not checkpoint_hit
+    ):
+        from analysis.analysis_checkpoint import save_analysis_checkpoint
+
+        checkpoint_intent_report = None
+
+        if intent is not None:
+            try:
+                checkpoint_intent_report = intent.report()
+            except Exception as exc:
+                print(f"      (intent report could not be checkpointed: {exc})")
+
+        saved = save_analysis_checkpoint(
+            checkpoint_path,
+            fingerprint=analysis_fingerprint,
+            candidates=candidates,
+            rejections=rejections,
+            intent_report=checkpoint_intent_report,
+        )
+
+        if saved:
+            print("      Standard-analysis checkpoint saved.")
+
     db.set_video_status(video.video_id, "analyzed")
 
     outcome = summarise_run(candidates, rejections, config)
@@ -667,6 +889,8 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False, star
         # What the direction was understood as, and what it couldn't find,
         # where the clip page shows it.
         outcome["intent"] = intent.report()
+    elif restored_intent_report is not None:
+        outcome["intent"] = restored_intent_report
     if sport_profile is not None and getattr(sport_profile, "report_data", None):
         # What the match gave (goals found, the score read, replays grouped).
         outcome["sport"] = sport_profile.report_data
@@ -698,18 +922,15 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False, star
         print(f"      [{c.score:3d}] {c.start:7.1f}s - {c.end:7.1f}s  {c.hook}")
         print(f"            ({breakdown})")
 
-    # F02: generate and cache original commentary scripts before rendering.
-    # This stage only creates text artifacts; it does not modify rendered clips.
+    # F03: complete commentary and required TTS preflight before rendering.
+    # TTS-enabled jobs must have a valid WAV for every eligible candidate.
+    # TTS-disabled jobs preserve the original F02 behavior.
     enhancement_settings = config["clips"]["enhancements"]
     commentary_settings = enhancement_settings["commentary"]
+    tts_settings = commentary_settings["tts"]
+    tts_enabled = tts_settings["enabled"]
 
     if commentary_settings["enabled"]:
-        from core.enhancements import commentary_is_eligible
-        from analysis.commentary import (
-            CommentaryInputError,
-            CommentaryGenerationError,
-            generate_commentary_script,
-        )
 
         commentary_dir = (
             data_dir
@@ -717,76 +938,158 @@ def process_video(url: str, config: dict, db: StateDB, force: bool = False, star
             / _safe_name(video.video_id, "video")
             / (video.range_key or "full")
         )
-        commentary_dir.mkdir(parents=True, exist_ok=True)
 
         generated_scripts = 0
+        generated_audio = 0
         skipped_short = 0
         skipped_no_transcript = 0
 
-        print(
-            f"      Generating commentary scripts for "
-            f"{len(candidates)} selected clip(s)..."
-        )
-
-        for candidate in candidates:
-            if not commentary_is_eligible(
-                enhancement_settings,
-                candidate.duration,
-            ):
-                skipped_short += 1
-                continue
-
-            start_ms = int(round(candidate.start * 1000))
-            end_ms = int(round(candidate.end * 1000))
-
-            script_path = commentary_dir / f"{start_ms}_{end_ms}.json"
-
-            try:
-                script = generate_commentary_script(
-                    candidate=candidate,
-                    segments=segments,
-                    video_title=video.title,
-                    llm=llm,
-                    settings=commentary_settings,
-                    language=content_lang or "en",
-                    cache_path=script_path,
-                )
-            except CommentaryInputError as exc:
-                skipped_no_transcript += 1
-                print(
-                    f"      Commentary skipped for "
-                    f"{candidate.start:.1f}s–{candidate.end:.1f}s: {exc}"
-                )
-                continue
-
-            except CommentaryGenerationError as exc:
-                print(
-                    f"      Commentary generation stopped: "
-                    f"{exc.kind or 'generation_error'}"
-                )
-                print(
-                    "      No further commentary requests will be made "
-                    "for this job."
-                )
-                print(
-                    "      Continuing with ordinary clip rendering."
-                )
-                break
-
-            generated_scripts += 1
-
-            print(
-                f"      Commentary [{candidate.score}]: "
-                f"{script.word_count} { 'units' if script.language.startswith(('zh', 'ja', 'ko')) else 'words' }, "
-                f"approximately {script.estimated_duration_seconds:.1f}s "
-                f"-> {script_path}"
+        try:
+            from core.enhancements import commentary_is_eligible
+            from analysis.commentary import (
+                CommentaryInputError,
+                CommentaryGenerationError,
+                generate_commentary_script,
             )
 
-        print(
-            f"      Commentary scripts ready: {generated_scripts}; "
-            f"short clips skipped: {skipped_short}; "
-            f"no transcript skipped: {skipped_no_transcript}"
-        )
+            if tts_enabled:
+                from analysis.commentary_audio import generate_commentary_audio
+            commentary_dir.mkdir(parents=True, exist_ok=True)
+
+            print(
+                f"      Generating commentary scripts for "
+                f"{len(candidates)} selected clip(s)..."
+            )
+
+            for candidate in candidates:
+                if not commentary_is_eligible(
+                    enhancement_settings,
+                    candidate.duration,
+                ):
+                    skipped_short += 1
+                    continue
+
+                start_ms = int(round(candidate.start * 1000))
+                end_ms = int(round(candidate.end * 1000))
+
+                script_path = commentary_dir / f"{start_ms}_{end_ms}.json"
+
+                try:
+                    script = generate_commentary_script(
+                        candidate=candidate,
+                        segments=segments,
+                        video_title=video.title,
+                        llm=llm,
+                        settings=commentary_settings,
+                        language=content_lang or "en",
+                        cache_path=script_path,
+                    )
+
+                except CommentaryInputError as exc:
+                    # Without TTS, preserve F02's skip behavior.
+                    # With TTS, this is a required narration failure.
+                    if tts_enabled:
+                        raise
+
+                    skipped_no_transcript += 1
+                    print(
+                        f"      Commentary skipped for "
+                        f"{candidate.start:.1f}s–{candidate.end:.1f}s: {exc}"
+                    )
+                    continue
+
+                except CommentaryGenerationError as exc:
+                    # Without TTS, preserve F02's stop-and-render behavior.
+                    # With TTS, rendering without the required narration
+                    # would defeat the purpose of enabling TTS.
+                    if tts_enabled:
+                        raise
+
+                    print(
+                        f"      Commentary generation stopped: "
+                        f"{exc.kind or 'generation_error'}"
+                    )
+                    print(
+                        "      No further commentary requests will be made "
+                        "for this job."
+                    )
+                    print(
+                        "      Continuing with ordinary clip rendering."
+                    )
+                    break
+
+                generated_scripts += 1
+
+                print(
+                    f"      Commentary [{candidate.score}]: "
+                    f"{script.word_count} "
+                    f"{'units' if script.language.startswith(('zh', 'ja', 'ko')) else 'words'}, "
+                    f"approximately {script.estimated_duration_seconds:.1f}s "
+                    f"-> {script_path}"
+                )
+
+                if tts_enabled:
+                    # Use the same shared voice directory as multilingual
+                    # dubbing. Audio is stored beside its cached script.
+                    audio_path = script_path.with_suffix(".wav")
+
+                    audio = generate_commentary_audio(
+                        narration=script.narration,
+                        language=script.language,
+                        audio_path=audio_path,
+                        voices_dir=data_dir / "voices",
+                        voice_id=tts_settings["voice_id"],
+                    )
+
+                    generated_audio += 1
+
+                    print(
+                        f"      Commentary WAV ready: {audio.path} "
+                        f"({audio.duration_seconds:.2f}s, "
+                        f"voice={audio.voice_id}"
+                        f"{', cached' if audio.cached else ''})"
+                    )
+
+            print(
+                f"      Commentary scripts ready: {generated_scripts}; "
+                f"short clips skipped: {skipped_short}; "
+                f"no transcript skipped: {skipped_no_transcript}"
+            )
+
+            if tts_enabled:
+                print(
+                    f"      Required commentary WAVs ready: {generated_audio}"
+                )
+
+        except Exception as exc:
+            if not tts_enabled:
+                # Preserve the original behavior for unexpected F02 errors.
+                raise
+
+            # Required script/audio preflight failed. Do not enter metadata
+            # generation or clip rendering. Mark the video failed before
+            # propagating the error to the job runner.
+            message = (
+                "Required commentary/TTS preflight failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+            print(f"      {message}")
+
+            try:
+                db.set_process_seconds(
+                    video.video_id,
+                    time.monotonic() - started,
+                )
+            except Exception as state_error:
+                print(
+                    f"      (could not save failed processing duration: "
+                    f"{state_error})"
+                )
+
+            db.set_video_status(video.video_id, "failed")
+
+            raise RuntimeError(message) from exc
 
     print("[4/4] Rendering clips...")
     rendered = []

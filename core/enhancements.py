@@ -32,6 +32,10 @@ DEFAULT_ENHANCEMENT_SETTINGS: dict[str, Any] = {
             "original_during_hook": "duck",
             "duck_db": -14,
         },
+        "tts": {
+            "enabled": False,
+            "voice_id": None,
+        },
         "transition": {
             "enabled": True,
             "type": "fade_through_black",
@@ -142,6 +146,23 @@ def _choice(value: Any, path: str, choices: set[str]) -> None:
         )
 
 
+def _voice_id(value: Any, path: str) -> None:
+    """Validate an optional Piper voice ID without checking installation."""
+    if value is None:
+        return
+
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or len(value) > 128
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:#[0-9]+)?", value) is None
+    ):
+        raise EnhancementSettingsError(
+            f"{path} must be null or a valid Piper voice ID, optionally followed by #speaker_id."
+        )
+
+
 def _validate(settings: dict[str, Any]) -> None:
     commentary = settings["commentary"]
 
@@ -241,6 +262,23 @@ def _validate(settings: dict[str, Any]) -> None:
         -60,
         0,
     )
+
+    tts = commentary["tts"]
+
+    _boolean(
+        tts["enabled"],
+        "clips.enhancements.commentary.tts.enabled",
+    )
+
+    _voice_id(
+        tts["voice_id"],
+        "clips.enhancements.commentary.tts.voice_id",
+    )
+
+    if tts["enabled"] and not commentary["enabled"]:
+        raise EnhancementSettingsError(
+            "Commentary TTS requires commentary.enabled to be true."
+        )
 
     transition = commentary["transition"]
 

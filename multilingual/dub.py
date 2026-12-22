@@ -228,6 +228,152 @@ def _speak(text: str, voice: str, voices_dir: Path, out: Path, rate: float = 1.0
     return out.exists() and out.stat().st_size > 0
 
 
+
+def synthesize_wav(
+    text: str,
+    language: str,
+    out_path: Path,
+    voices_dir: Path,
+    voice_id: str | None = None,
+) -> tuple[Path, float, str, int | None]:
+    """Generate one standalone Piper WAV without modifying a video.
+
+    Returns:
+        (output_path, duration_seconds, resolved_voice_name, speaker_id)
+
+    The output is replaced atomically only after valid speech is generated.
+    """
+    import tempfile
+    import wave
+
+    narration = str(text or "").strip()
+    if not narration:
+        raise RuntimeError("The narration text is empty.")
+
+    language = (
+        str(language or "")
+        .strip()
+        .lower()
+        .replace("_", "-")
+        .split("-", 1)[0]
+    )
+    if not language:
+        raise RuntimeError("A narration language is required.")
+
+    if not available():
+        raise RuntimeError(
+            "Piper TTS is unavailable. Check the piper-tts installation."
+        )
+
+    if not supported(language):
+        raise RuntimeError(
+            f"Piper has no configured voice for language '{language}'."
+        )
+
+    if voice_id is not None:
+        if not isinstance(voice_id, str) or not voice_id.strip():
+            raise RuntimeError("The configured Piper voice ID is invalid.")
+        selected_voice = voice_id.strip()
+    else:
+        selected_voice = None
+
+    from multilingual.voices import resolve
+
+    voice_name, speaker = resolve(selected_voice, language)
+
+    if selected_voice:
+        requested_name, separator, requested_speaker = selected_voice.partition("#")
+
+        if voice_name != requested_name:
+            raise RuntimeError("The configured Piper voice ID is invalid.")
+
+        if separator and not requested_speaker.isdecimal():
+            raise RuntimeError("The configured Piper speaker ID is invalid.")
+
+    if not voice_name or not voice_name.startswith(f"{language}_"):
+        raise RuntimeError(
+            f"The selected Piper voice does not match language '{language}'."
+        )
+
+    voices_dir = Path(voices_dir)
+    installed_voice = ensure_voice(language, voices_dir, selected_voice)
+
+    if installed_voice is None:
+        raise RuntimeError(
+            f"Could not install or locate the Piper voice for '{language}'."
+        )
+
+    if installed_voice != voice_name:
+        raise RuntimeError(
+            "The installed Piper voice does not match the selected voice."
+        )
+
+    out_path = Path(out_path)
+    if out_path.suffix.lower() != ".wav":
+        raise RuntimeError("Piper speech output must use a .wav filename.")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{out_path.stem}.",
+        suffix=".tmp.wav",
+        dir=out_path.parent,
+    )
+    os.close(fd)
+    temporary_path = Path(temporary_name)
+
+    try:
+        if not _speak(
+            narration,
+            installed_voice,
+            voices_dir,
+            temporary_path,
+            speaker=speaker,
+        ):
+            raise RuntimeError(
+                f"Piper failed to synthesize speech for '{language}'."
+            )
+
+        with wave.open(str(temporary_path), "rb") as wav:
+            frames = wav.getnframes()
+            sample_rate = wav.getframerate()
+            channels = wav.getnchannels()
+            sample_width = wav.getsampwidth()
+
+            if (
+                wav.getcomptype() != "NONE"
+                or frames <= 0
+                or sample_rate <= 0
+                or channels <= 0
+                or sample_width <= 0
+            ):
+                raise RuntimeError(
+                    "Piper produced an invalid or empty WAV file."
+                )
+
+            audio_data = wav.readframes(frames)
+            expected_bytes = frames * channels * sample_width
+
+            if len(audio_data) != expected_bytes:
+                raise RuntimeError(
+                    "Piper produced an incomplete WAV file."
+                )
+
+            duration = frames / sample_rate
+
+        if duration <= 0:
+            raise RuntimeError(
+                "Piper produced audio with an invalid duration."
+            )
+
+        os.replace(temporary_path, out_path)
+
+        return out_path, duration, installed_voice, speaker
+
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 def _utterances(lines: list[dict]) -> list[tuple[str, float, float]]:
     """Caption lines regrouped into spoken sentences with their time span."""
     from multilingual.translate import _group_sentences

@@ -78,6 +78,10 @@ clips:
         original_during_hook: duck
         duck_db: -14
 
+      tts:
+        enabled: false
+        voice_id: null
+
       transition:
         enabled: true
         type: fade_through_black
